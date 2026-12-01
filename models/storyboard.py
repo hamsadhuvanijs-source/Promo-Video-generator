@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from typing import Literal
 
 
@@ -45,6 +45,25 @@ SUPPORTED_LAYOUTS_BY_ASPECT_RATIO = {
 }
 
 
+class FrameBounds(BaseModel):
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+    width: float = Field(gt=0, le=1)
+    height: float = Field(gt=0, le=1)
+
+    @model_validator(mode="after")
+    def keep_bounds_inside_frame(self):
+        if self.x + self.width > 1 or self.y + self.height > 1:
+            raise ValueError("Frame element bounds must stay inside the frame.")
+        return self
+
+
+class FrameCrop(BaseModel):
+    zoom: float = Field(default=1, ge=1, le=4)
+    x: float = Field(default=0, ge=-1, le=1)
+    y: float = Field(default=0, ge=-1, le=1)
+
+
 class Scene(BaseModel):
     duration_seconds: float = Field(gt=0)
     image_filename: str | None = None
@@ -60,6 +79,9 @@ class Scene(BaseModel):
     text_animation: Literal["fade", "rise", "slide_left", "slide_right", "pop", "none"] = "fade"
     transition: Literal["crossfade", "slide_left", "slide_right", "slide_up", "slide_down", "wipe_left", "wipe_right", "zoom"] = "crossfade"
     narration: str
+    image_bounds: FrameBounds | None = None
+    text_bounds: FrameBounds | None = None
+    image_crop: FrameCrop | None = None
     # Marks the final CTA scene so the renderer can keep its slide CTA-only.
     is_call_to_action: bool = False
 

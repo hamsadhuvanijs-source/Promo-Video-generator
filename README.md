@@ -6,7 +6,7 @@ Create polished promotional videos from product information and images. Generate
 
 - Generate product storyboards from descriptions, features, uploaded images, and a call to action.
 - Create videos from 5 seconds up to 4 minutes, with paced scenes and layouts tailored to 1:1, 16:9, or 9:16.
-- Review before rendering: assign images to scenes, choose layouts, and edit titles, captions, supporting points, and narration.
+- Review before rendering: assign images, choose layouts, and edit narration. Open a scene to drag or resize its image and text, crop the image by zooming and repositioning, or double-click text to edit it inline; inline edits save when you click away.
 - Customize colors, typography, and text sizes; receive optional WCAG contrast warnings.
 - Add generated narration or upload background music.
 - Track rendering progress and browse video history.

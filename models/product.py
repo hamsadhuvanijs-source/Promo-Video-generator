@@ -46,6 +46,7 @@ class ProductInput(BaseModel):
     font_family: FontFamily | None = None
     text_size: int | None = Field(default=None, ge=32, le=96)
     aspect_ratio: Literal["16:9", "9:16", "1:1"] = "16:9"
+    video_resolution: Literal["480p", "720p", "1080p", "1440p", "2160p"] = "1080p"
     tone: str = "Professional"
     call_to_action: str
 

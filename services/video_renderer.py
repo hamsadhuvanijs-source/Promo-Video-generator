@@ -13,6 +13,13 @@ OUTPUT_DIR = BASE_DIR / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 VIDEO_DIMENSIONS = {"16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080)}
+VIDEO_RESOLUTION_SHORT_EDGES = {
+    "480p": 480,
+    "720p": 720,
+    "1080p": 1080,
+    "1440p": 1440,
+    "2160p": 2160,
+}
 FPS = 24
 FRAME_TOLERANCE = 1 / FPS + 0.02
 FONT_PATHS = [
@@ -25,6 +32,21 @@ BOLD_FONT_PATHS = [
     Path("C:/Windows/Fonts/seguisb.ttf"),
     Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
 ]
+
+
+def get_video_dimensions(aspect_ratio: str, video_resolution: str = "1080p") -> tuple[int, int]:
+    if aspect_ratio not in VIDEO_DIMENSIONS:
+        raise ValueError("Unsupported aspect ratio.")
+    if video_resolution not in VIDEO_RESOLUTION_SHORT_EDGES:
+        raise ValueError("Unsupported video resolution.")
+
+    base_width, base_height = VIDEO_DIMENSIONS[aspect_ratio]
+    scale = VIDEO_RESOLUTION_SHORT_EDGES[video_resolution] / min(base_width, base_height)
+    width = round(base_width * scale / 2) * 2
+    height = round(base_height * scale / 2) * 2
+    return width, height
+
+
 FONT_FAMILY_PATHS = {
     "Arial": {
         "regular": [Path("C:/Windows/Fonts/arial.ttf"), Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")],
@@ -273,6 +295,45 @@ def load_product_image(
         raise ValueError(f"Unsupported image fit mode: {fit}")
 
 
+def load_cropped_product_image(
+    filename: str,
+    size: tuple[int, int],
+    crop: dict[str, float],
+):
+    if Path(filename).name != filename:
+        raise ValueError("Invalid image filename in storyboard.")
+    image_path = IMAGE_DIR / filename
+    if not image_path.is_file():
+        raise ValueError(f"Product image not found: {filename}")
+
+    zoom = float(crop.get("zoom", 1))
+    center_x = float(crop.get("x", 0))
+    center_y = float(crop.get("y", 0))
+    if not 1 <= zoom <= 4 or not -1 <= center_x <= 1 or not -1 <= center_y <= 1:
+        raise ValueError("Invalid image crop in storyboard.")
+
+    with Image.open(image_path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        target_width, target_height = size
+        target_ratio = target_width / target_height
+        source_width, source_height = image.size
+        crop_width = max(1, min(source_width, source_height * target_ratio) / zoom)
+        crop_height = max(1, crop_width / target_ratio)
+        left = max(0, min(source_width - crop_width, (source_width - crop_width) * (center_x + 1) / 2))
+        top = max(0, min(source_height - crop_height, (source_height - crop_height) * (center_y + 1) / 2))
+        left_pixel = round(left)
+        top_pixel = round(top)
+        cropped = image.crop(
+            (
+                left_pixel,
+                top_pixel,
+                min(source_width, max(left_pixel + 1, round(left + crop_width))),
+                min(source_height, max(top_pixel + 1, round(top + crop_height))),
+            )
+        )
+        return cropped.resize(size, Image.Resampling.LANCZOS)
+
+
 IMAGE_PANEL_LAYOUTS = {
     "split_left",
     "split_right",
@@ -339,6 +400,21 @@ def _image_panel_geometry(layout: str, video_size: tuple[int, int]):
     raise ValueError(f"Unsupported split scene layout: {layout}")
 
 
+def _pixel_bounds(bounds: dict | None, video_size: tuple[int, int]):
+    if bounds is None:
+        return None
+    width, height = video_size
+    left = round(float(bounds["x"]) * width)
+    top = round(float(bounds["y"]) * height)
+    right = round((float(bounds["x"]) + float(bounds["width"])) * width)
+    bottom = round((float(bounds["y"]) + float(bounds["height"])) * height)
+    left = min(max(0, left), width - 1)
+    top = min(max(0, top), height - 1)
+    right = min(max(left + 1, right), width)
+    bottom = min(max(top + 1, bottom), height)
+    return left, top, right - left, bottom - top
+
+
 def create_image_free_background(video_size: tuple[int, int], theme: dict) -> Image.Image:
     width, height = video_size
     accent_color = tuple(int(channel) for channel in theme["accent"])
@@ -367,6 +443,7 @@ def _make_text_layers(
     header_text_size: int = 62,
     content_font_family: str = "Arial",
     content_text_size: int = 28,
+    text_bounds: tuple[int, int, int, int] | None = None,
 ):
     """
     Return [backing_panel, title_layer, caption_layer, point_layers...].
@@ -383,7 +460,21 @@ def _make_text_layers(
     points = points[:4 if not scene.get("image_filename") else 3]
     count = len(points)
 
-    if split:
+    if text_bounds is not None:
+        text_panel_x, text_panel_y, text_width, text_height = text_bounds
+        panel_margin_x = int(text_width * .07)
+        panel_margin_y = int(text_height * .07)
+        text_x = text_panel_x + panel_margin_x
+        available_width = max(1, int(text_width * .86))
+        area_top = text_panel_y + panel_margin_y
+        area_bottom = text_panel_y + text_height - panel_margin_y
+        fit_scale = min(1.0, text_height / max(1, height * .42))
+        scaled_header_size = header_text_size * height / 1080 * fit_scale
+        scaled_content_size = content_text_size * height / 1080 * fit_scale
+        title_size = max(8, int(scaled_header_size * (.91 if count >= 3 else .993)))
+        caption_size = max(8, int(scaled_content_size))
+        point_size = max(8, int(scaled_content_size * (.90 if count >= 3 else 1)))
+    elif split:
         _, _, (text_panel_x, text_panel_y, text_width, text_height) = _image_panel_geometry(
             scene["layout"], video_size
         )
@@ -418,7 +509,10 @@ def _make_text_layers(
     measure = ImageDraw.Draw(Image.new("RGBA", (2, 2)))
     title_lines = wrap_text(measure, scene["title"].strip(), title_font, available_width)
     caption_lines = wrap_text(measure, scene["caption"].strip(), caption_font, available_width)
-    point_lines = [wrap_text(measure, point, point_font, available_width - int(width*.025)) for point in points]
+    point_lines = [
+        wrap_text(measure, point, point_font, max(1, available_width - int(width*.025)))
+        for point in points
+    ]
 
     title_gap = int(height * .012)
     caption_gap = int(height * .008)
@@ -445,7 +539,17 @@ def _make_text_layers(
     # Full-screen scenes get a substantial, padded backing panel. It is
     # composited beneath the text and remains stationary during text entry.
     backing = Image.new("RGBA", video_size, (0, 0, 0, 0))
-    if not split:
+    if text_bounds is not None:
+        panel_x, panel_y, panel_width, panel_height = text_bounds
+        panel_draw = ImageDraw.Draw(backing)
+        panel_draw.rounded_rectangle(
+            (panel_x, panel_y, panel_x + panel_width, panel_y + panel_height),
+            radius=max(8, int(min(width, height) * .018)),
+            fill=(*theme["panel"], 232),
+            outline=(*theme["accent"], 170),
+            width=max(2, int(min(width, height) * .002)),
+        )
+    elif not split:
         pad_x = int(width * .035)
         pad_y = int(height * .035)
         left = max(0, text_x-pad_x)
@@ -546,6 +650,52 @@ def create_scene_layers(
     theme = resolve_style(video_style, palette=palette)
     layout = scene["layout"]
     filename = scene.get("image_filename")
+    image_bounds = _pixel_bounds(scene.get("image_bounds"), video_size)
+    text_bounds = _pixel_bounds(scene.get("text_bounds"), video_size)
+
+    if image_bounds is not None or text_bounds is not None:
+        background = (
+            create_image_free_background(video_size, theme)
+            if not filename
+            else Image.new("RGB", video_size, theme["panel"])
+        )
+        if filename and image_bounds is not None:
+            image_x, image_y, image_width, image_height = image_bounds
+            image_crop = scene.get("image_crop")
+            if image_crop is not None:
+                product_image = load_cropped_product_image(
+                    filename,
+                    (image_width, image_height),
+                    image_crop,
+                ).convert("RGBA")
+            else:
+                product_image = load_product_image(
+                    filename,
+                    (image_width, image_height),
+                    fit="cover" if layout == "full_screen_overlay" else "contain",
+                    background=theme["panel"],
+                ).convert("RGBA")
+            if layout == "full_screen_overlay":
+                overlay = Image.new(
+                    "RGBA",
+                    product_image.size,
+                    (*theme["panel"], int(theme["overlay"])),
+                )
+                product_image = Image.alpha_composite(product_image, overlay)
+            background.paste(product_image.convert("RGB"), (image_x, image_y))
+
+        text_layers = _make_text_layers(
+            scene,
+            video_size,
+            theme,
+            split=text_bounds is not None or layout in IMAGE_PANEL_LAYOUTS,
+            header_font_family=header_font_family,
+            header_text_size=header_text_size,
+            content_font_family=content_font_family,
+            content_text_size=content_text_size,
+            text_bounds=text_bounds,
+        )
+        return background, text_layers
 
     if layout == "full_screen_overlay" or not filename:
         if filename:
@@ -711,6 +861,10 @@ def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str
     legacy_animation = scene.get("animation", "none")
     image_animation = scene.get("image_animation") or legacy_animation
     text_animation = scene.get("text_animation", "fade")
+    has_custom_bounds = (
+        scene.get("image_bounds") is not None
+        or scene.get("text_bounds") is not None
+    )
     background, text_layers = create_scene_layers(
         scene,
         video_size,
@@ -730,7 +884,9 @@ def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str
 
     def make_frame(t):
         p = min(1.0, max(0.0, t/max(duration, .001)))
-        if scene["layout"] in IMAGE_PANEL_LAYOUTS and scene.get("image_filename"):
+        if has_custom_bounds:
+            image_frame = animate_image_layer(background, image_animation, p)
+        elif scene["layout"] in IMAGE_PANEL_LAYOUTS and scene.get("image_filename"):
             theme = resolve_style(video_style, palette=palette)
             image_size, image_position, _ = _image_panel_geometry(scene["layout"], video_size)
             image_frame_rgb = animate_image_layer(
@@ -763,7 +919,9 @@ def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str
                 composed = Image.blend(Image.new("RGB", video_size, (0, 0, 0)), composed, transition_progress)
         return np.asarray(composed)
 
-    if scene["layout"] in IMAGE_PANEL_LAYOUTS and scene.get("image_filename"):
+    if has_custom_bounds:
+        final_background = animate_image_layer(background, image_animation, 1.0)
+    elif scene["layout"] in IMAGE_PANEL_LAYOUTS and scene.get("image_filename"):
         theme = resolve_style(video_style, palette=palette)
         image_size, image_position, _ = _image_panel_geometry(scene["layout"], video_size)
         final_image_rgb = animate_image_layer(
@@ -796,11 +954,14 @@ def render_video(storyboard: dict, aspect_ratio: str = "16:9",
                  header_font_family: str = "Arial",
                  header_text_size: int = 62,
                  content_font_family: str = "Arial",
-                 content_text_size: int = 28):
+                 content_text_size: int = 28,
+                 video_resolution: str = "1080p"):
     if Path(output_filename).name != output_filename or Path(output_filename).suffix.lower() != ".mp4":
         raise ValueError("Output filename must be a valid MP4 filename.")
     if aspect_ratio not in VIDEO_DIMENSIONS:
         raise ValueError("Unsupported aspect ratio.")
+    if video_resolution not in VIDEO_RESOLUTION_SHORT_EDGES:
+        raise ValueError("Unsupported video resolution.")
     if not 32 <= header_text_size <= 96:
         raise ValueError("Header text size must be between 32 and 96.")
     if not 16 <= content_text_size <= 64:
@@ -826,7 +987,7 @@ def render_video(storyboard: dict, aspect_ratio: str = "16:9",
             f"storyboard={storyboard_duration:.3f}s, selected={target_duration:.3f}s."
         )
 
-    video_size = VIDEO_DIMENSIONS[aspect_ratio]
+    video_size = get_video_dimensions(aspect_ratio, video_resolution)
     clips, final_video, audio_clip = [], None, None
     output_path = OUTPUT_DIR/output_filename
     try:
@@ -894,6 +1055,12 @@ def render_video(storyboard: dict, aspect_ratio: str = "16:9",
                 raise RuntimeError(
                     f"Encoded MP4 duration is {encoded_duration:.3f}s; selected duration "
                     f"was {target_duration:.3f}s (tolerance {FRAME_TOLERANCE:.3f}s)."
+                )
+            if (check_video.w, check_video.h) != video_size:
+                raise RuntimeError(
+                    f"Encoded MP4 dimensions are {check_video.w}x{check_video.h}; "
+                    f"selected {video_resolution} output requires "
+                    f"{video_size[0]}x{video_size[1]}."
                 )
         finally:
             check_video.close()

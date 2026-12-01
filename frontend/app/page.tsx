@@ -1,7 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
+import type {
+  CSSProperties,
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+  Ref,
+} from "react";
 import { contrastRatio } from "wcag-contrast-utils";
 import "./history.css";
 
@@ -23,6 +29,7 @@ type FontFamily =
   | "Times New Roman"
   | "Verdana";
 type AspectRatio = "16:9" | "9:16" | "1:1";
+type VideoResolution = "480p" | "720p" | "1080p" | "1440p" | "2160p";
 type SceneLayout =
   | "full_screen_overlay"
   | "split_left"
@@ -40,6 +47,77 @@ type SceneLayout =
   | "portrait_stack"
   | "portrait_split_cards"
   | "portrait_image_text_rows";
+type FrameBounds = { x: number; y: number; width: number; height: number };
+type FrameCrop = { zoom: number; x: number; y: number };
+type FrameElement = "image" | "text";
+type FrameGestureMode = "move" | "resize" | "crop";
+const DEFAULT_FRAME_CROP: FrameCrop = { zoom: 1, x: 0, y: 0 };
+const DEFAULT_FRAME_BOUNDS: Record<SceneLayout, { image: FrameBounds; text: FrameBounds }> = {
+  full_screen_overlay: {
+    image: { x: 0, y: 0, width: 1, height: 1 },
+    text: { x: 0.1, y: 0.28, width: 0.8, height: 0.44 },
+  },
+  split_left: {
+    image: { x: 0, y: 0, width: 0.55, height: 1 },
+    text: { x: 0.55, y: 0, width: 0.45, height: 1 },
+  },
+  split_right: {
+    image: { x: 0.45, y: 0, width: 0.55, height: 1 },
+    text: { x: 0, y: 0, width: 0.45, height: 1 },
+  },
+  image_top: {
+    image: { x: 0, y: 0, width: 1, height: 0.55 },
+    text: { x: 0, y: 0.55, width: 1, height: 0.45 },
+  },
+  image_bottom: {
+    image: { x: 0, y: 0.45, width: 1, height: 0.55 },
+    text: { x: 0, y: 0, width: 1, height: 0.45 },
+  },
+  square_stack: {
+    image: { x: 0, y: 0, width: 1, height: 0.5 },
+    text: { x: 0, y: 0.5, width: 1, height: 0.5 },
+  },
+  square_split_left: {
+    image: { x: 0, y: 0, width: 0.52, height: 1 },
+    text: { x: 0.52, y: 0, width: 0.48, height: 1 },
+  },
+  square_split_right: {
+    image: { x: 0.48, y: 0, width: 0.52, height: 1 },
+    text: { x: 0, y: 0, width: 0.48, height: 1 },
+  },
+  square_split_cards: {
+    image: { x: 0, y: 0, width: 0.54, height: 1 },
+    text: { x: 0.56, y: 0.07, width: 0.41, height: 0.86 },
+  },
+  landscape_split_left: {
+    image: { x: 0, y: 0, width: 0.6, height: 1 },
+    text: { x: 0.6, y: 0, width: 0.4, height: 1 },
+  },
+  landscape_split_right: {
+    image: { x: 0.4, y: 0, width: 0.6, height: 1 },
+    text: { x: 0, y: 0, width: 0.4, height: 1 },
+  },
+  landscape_image_banner: {
+    image: { x: 0, y: 0, width: 1, height: 0.56 },
+    text: { x: 0.03, y: 0.59, width: 0.94, height: 0.38 },
+  },
+  landscape_split_cards: {
+    image: { x: 0, y: 0, width: 0.43, height: 1 },
+    text: { x: 0.46, y: 0.06, width: 0.51, height: 0.88 },
+  },
+  portrait_stack: {
+    image: { x: 0, y: 0, width: 1, height: 0.48 },
+    text: { x: 0, y: 0.48, width: 1, height: 0.52 },
+  },
+  portrait_split_cards: {
+    image: { x: 0, y: 0, width: 1, height: 0.43 },
+    text: { x: 0.04, y: 0.47, width: 0.92, height: 0.5 },
+  },
+  portrait_image_text_rows: {
+    image: { x: 0, y: 0, width: 0.4, height: 1 },
+    text: { x: 0.4, y: 0, width: 0.6, height: 1 },
+  },
+};
 const LAYOUT_OPTIONS_BY_ASPECT_RATIO: Record<AspectRatio, { value: SceneLayout; label: string }[]> = {
   "1:1": [
     { value: "full_screen_overlay", label: "Full-bleed image with text overlay" },
@@ -69,6 +147,314 @@ const PREVIEW_SIZE_BY_ASPECT_RATIO: Record<AspectRatio, { width: number; height:
 };
 function isAspectRatio(value: string | undefined): value is AspectRatio {
   return value === "16:9" || value === "9:16" || value === "1:1";
+}
+function isVideoResolution(value: string | undefined): value is VideoResolution {
+  return value === "480p" || value === "720p" || value === "1080p" || value === "1440p" || value === "2160p";
+}
+function getDefaultBounds(layout: SceneLayout, element: FrameElement): FrameBounds {
+  return DEFAULT_FRAME_BOUNDS[layout][element];
+}
+function boundsStyle(bounds: FrameBounds): CSSProperties {
+  return {
+    left: `${bounds.x * 100}%`,
+    top: `${bounds.y * 100}%`,
+    right: "auto",
+    bottom: "auto",
+    width: `${bounds.width * 100}%`,
+    height: `${bounds.height * 100}%`,
+  };
+}
+
+type FrameCanvasProps = {
+  scene: Scene;
+  imageUrl: string;
+  aspectRatio: AspectRatio;
+  palette: Palette;
+  headerFontFamily: FontFamily;
+  headerTextSize: number;
+  contentFontFamily: FontFamily;
+  contentTextSize: number;
+  large?: boolean;
+  interactive?: boolean;
+  cropMode?: boolean;
+  selectedElement?: FrameElement | null;
+  canvasRef?: Ref<HTMLDivElement>;
+  onElementPointerDown?: (
+    event: ReactPointerEvent<HTMLElement>,
+    element: FrameElement,
+    mode: FrameGestureMode,
+  ) => void;
+  onCanvasPointerMove?: (event: ReactPointerEvent<HTMLDivElement>) => void;
+  onCanvasPointerUp?: (event: ReactPointerEvent<HTMLDivElement>) => void;
+  onTextChange?: (field: "title" | "caption" | "points", value: string, pointIndex?: number) => void;
+};
+
+function InlineFrameText({
+  value,
+  label,
+  editable,
+  multiline = false,
+  style,
+  className,
+  onSave,
+}: {
+  value: string;
+  label: string;
+  editable: boolean;
+  multiline?: boolean;
+  style: CSSProperties;
+  className: string;
+  onSave: (value: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const editorRef = useRef<HTMLSpanElement>(null);
+  const cancelEdit = useRef(false);
+
+  useEffect(() => {
+    if (!editing || !editorRef.current) return;
+    editorRef.current.focus();
+    const range = document.createRange();
+    range.selectNodeContents(editorRef.current);
+    range.collapse(false);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  }, [editing]);
+
+  return (
+    <span
+      ref={editorRef}
+      className={`${className}${editing ? " frame-inline-editor" : ""}`}
+      style={style}
+      title={editable ? "Double-click to edit" : undefined}
+      contentEditable={editing ? "plaintext-only" : false}
+      suppressContentEditableWarning
+      role={editing ? "textbox" : undefined}
+      aria-label={editing ? label : undefined}
+      aria-multiline={editing ? multiline : undefined}
+      onBlur={(event) => {
+        if (!editing) return;
+        if (!cancelEdit.current) {
+          const text = multiline ? event.currentTarget.innerText : event.currentTarget.textContent || "";
+          onSave(text.replace(/\r?\n$/, ""));
+        }
+        cancelEdit.current = false;
+        setEditing(false);
+      }}
+      onKeyDown={(event: ReactKeyboardEvent<HTMLSpanElement>) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          cancelEdit.current = true;
+          event.currentTarget.textContent = value;
+          event.currentTarget.blur();
+        } else if (event.key === "Enter" && (!multiline || event.ctrlKey || event.metaKey)) {
+          event.preventDefault();
+          event.currentTarget.blur();
+        }
+      }}
+      onPointerDown={(event) => {
+        if (editing) event.stopPropagation();
+      }}
+      onDoubleClick={editable ? (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelEdit.current = false;
+        setEditing(true);
+      } : undefined}
+    >
+      {value}
+    </span>
+  );
+}
+
+function FrameCanvas({
+  scene,
+  imageUrl,
+  aspectRatio,
+  palette,
+  headerFontFamily,
+  headerTextSize,
+  contentFontFamily,
+  contentTextSize,
+  large = false,
+  interactive = false,
+  cropMode = false,
+  selectedElement = null,
+  canvasRef,
+  onElementPointerDown,
+  onCanvasPointerMove,
+  onCanvasPointerUp,
+  onTextChange,
+}: FrameCanvasProps) {
+  const previewSize = PREVIEW_SIZE_BY_ASPECT_RATIO[aspectRatio];
+  const layout = scene.image_filename ? scene.layout : "full_screen_overlay";
+  const isManualLayout = Boolean(scene.image_bounds || scene.text_bounds);
+  const imageBounds = scene.image_bounds || getDefaultBounds(layout, "image");
+  const textBounds = scene.text_bounds || getDefaultBounds(layout, "text");
+  const imageCrop = scene.image_crop || DEFAULT_FRAME_CROP;
+  const cropApplied = Boolean(scene.image_crop) || cropMode;
+  const isSplitLayout = layout !== "full_screen_overlay";
+  const isCardLayout = [
+    "square_split_cards",
+    "landscape_image_banner",
+    "landscape_split_cards",
+    "portrait_split_cards",
+  ].includes(layout);
+  const editorMaxWidth = aspectRatio === "9:16" ? 420 : aspectRatio === "1:1" ? 700 : 900;
+  const fontScale = large
+    ? previewSize.scale * (editorMaxWidth / previewSize.maxWidth)
+    : previewSize.scale;
+  const canvasStyle: CSSProperties = {
+    aspectRatio: `${previewSize.width} / ${previewSize.height}`,
+    maxWidth: large ? editorMaxWidth : previewSize.maxWidth,
+    backgroundColor: palette.background,
+    color: palette.text,
+    borderColor: palette.accent,
+    ...(large ? { width: `min(86vw, ${editorMaxWidth}px)` } : {}),
+  };
+  const textContents = (
+    <>
+      <InlineFrameText
+        className="frame-inline-title"
+        value={scene.title || "Scene title"}
+        label="Edit scene title"
+        editable={interactive}
+        style={{
+        fontFamily: FONT_FAMILY_STACKS[headerFontFamily],
+        fontSize: `${Math.max(9, headerTextSize * fontScale)}px`,
+        fontWeight: 700,
+      }}
+        onSave={(value) => onTextChange?.("title", value)}
+      />
+      {scene.caption && <InlineFrameText
+        className="frame-inline-caption"
+        value={scene.caption}
+        label="Edit scene caption"
+        editable={interactive}
+        multiline
+        style={{
+        fontFamily: FONT_FAMILY_STACKS[contentFontFamily],
+        fontSize: `${Math.max(8, contentTextSize * fontScale)}px`,
+        color: palette.muted,
+        opacity: 1,
+      }}
+        onSave={(value) => onTextChange?.("caption", value)}
+      />}
+      {scene.points.some(Boolean) && (
+        <ul>{scene.points.map((point, pointIndex) => point ? (
+          <li
+            key={pointIndex}
+            style={{
+              fontFamily: FONT_FAMILY_STACKS[contentFontFamily],
+              fontSize: `${Math.max(8, contentTextSize * fontScale)}px`,
+              color: palette.text,
+              opacity: 1,
+            }}
+          >
+            <span className="scene-preview-bullet" style={{ backgroundColor: palette.accent }} aria-hidden="true" />
+            <InlineFrameText
+              className="frame-inline-point"
+              value={point}
+              label={`Edit supporting point ${pointIndex + 1}`}
+              editable={interactive}
+              style={{ fontFamily: FONT_FAMILY_STACKS[contentFontFamily] }}
+              onSave={(value) => onTextChange?.("points", value, pointIndex)}
+            />
+          </li>
+        ) : null)}</ul>
+      )}
+    </>
+  );
+
+  if (isManualLayout) {
+    return (
+      <div
+        ref={canvasRef}
+        className={`scene-preview scene-preview-manual${large ? " frame-editor-canvas" : ""}`}
+        style={canvasStyle}
+        onPointerMove={onCanvasPointerMove}
+        onPointerUp={onCanvasPointerUp}
+        onPointerCancel={onCanvasPointerUp}
+      >
+        {imageUrl && (
+          <div
+            className={`manual-frame-element manual-frame-image${interactive && selectedElement === "image" ? " selected" : ""}${cropMode ? " crop-mode" : ""}`}
+            style={{ ...boundsStyle(imageBounds), touchAction: interactive ? "none" : "auto" }}
+            onPointerDown={interactive ? (event) => onElementPointerDown?.(event, "image", cropMode ? "crop" : "move") : undefined}
+          >
+            <Image
+              src={imageUrl}
+              alt=""
+              width={640}
+              height={360}
+              unoptimized
+              style={{
+                width: "100%",
+                height: "100%",
+                objectFit: cropApplied || layout === "full_screen_overlay" ? "cover" : "contain",
+                objectPosition: `${50 + imageCrop.x * 50}% ${50 + imageCrop.y * 50}%`,
+                transform: `translate(${-imageCrop.x * (imageCrop.zoom - 1) * 50}%, ${-imageCrop.y * (imageCrop.zoom - 1) * 50}%) scale(${imageCrop.zoom})`,
+                transformOrigin: "center",
+              }}
+            />
+            {interactive && !cropMode && (
+              <button
+                type="button"
+                className="frame-resize-handle"
+                aria-label="Resize image"
+                onPointerDown={(event) => onElementPointerDown?.(event, "image", "resize")}
+              />
+            )}
+          </div>
+        )}
+        {!imageUrl && <div className="scene-preview-empty">Designed text slide</div>}
+        <div
+          className={`scene-preview-copy manual-frame-element manual-frame-text${interactive && selectedElement === "text" ? " selected" : ""}`}
+          style={{
+            ...boundsStyle(textBounds),
+            boxSizing: "border-box",
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "center",
+            transform: "none",
+            overflow: "hidden",
+            padding: "3%",
+            backgroundColor: isSplitLayout ? palette.background : `${palette.background}E0`,
+            border: isCardLayout ? `1px solid ${palette.accent}` : "1px solid transparent",
+            touchAction: interactive ? "none" : "auto",
+          }}
+          onPointerDown={interactive ? (event) => onElementPointerDown?.(event, "text", "move") : undefined}
+        >
+          {textContents}
+          {interactive && (
+            <button
+              type="button"
+              className="frame-resize-handle"
+              aria-label="Resize text box"
+              onPointerDown={(event) => onElementPointerDown?.(event, "text", "resize")}
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={`scene-preview layout-${layout}`} style={canvasStyle}>
+      {imageUrl
+        ? <Image src={imageUrl} alt="" width={640} height={360} unoptimized />
+        : <div className="scene-preview-empty">Designed text slide</div>}
+      <div
+        className="scene-preview-copy"
+        style={{
+          backgroundColor: isSplitLayout ? palette.background : `${palette.background}E0`,
+          borderColor: isCardLayout ? palette.accent : "transparent",
+        }}
+      >
+        {textContents}
+      </div>
+    </div>
+  );
 }
 const FONT_FAMILIES: FontFamily[] = [
   "Arial",
@@ -120,6 +506,7 @@ type ProductInput = {
   font_family?: FontFamily;
   text_size?: number;
   aspect_ratio?: AspectRatio;
+  video_resolution?: VideoResolution;
   tone?: string;
   call_to_action?: string;
   image_files?: string[];
@@ -144,6 +531,21 @@ type Scene = {
   transition?: string;
   narration: string;
   is_call_to_action?: boolean;
+  image_bounds?: FrameBounds | null;
+  text_bounds?: FrameBounds | null;
+  image_crop?: FrameCrop | null;
+};
+type FrameGesture = {
+  pointerId: number;
+  sceneIndex: number;
+  element: FrameElement;
+  mode: FrameGestureMode;
+  startX: number;
+  startY: number;
+  canvasWidth: number;
+  canvasHeight: number;
+  bounds: FrameBounds;
+  crop: FrameCrop;
 };
 
 type Storyboard = {
@@ -243,6 +645,7 @@ export default function Home() {
   const [contentTextSize, setContentTextSize] = useState(28);
   const [formStep, setFormStep] = useState<1 | 2>(1);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("16:9");
+  const [videoResolution, setVideoResolution] = useState<VideoResolution>("1080p");
   const [tone, setTone] = useState("Professional");
   const [backgroundMusic, setBackgroundMusic] = useState(true);
   const [audioSource, setAudioSource] = useState<"builtin" | "upload">("builtin");
@@ -252,6 +655,11 @@ export default function Home() {
   const [phase, setPhase] = useState<"create" | "review">("create");
   const [draftProduct, setDraftProduct] = useState<ProductInput | null>(null);
   const [storyboard, setStoryboard] = useState<Storyboard | null>(null);
+  const [editingSceneIndex, setEditingSceneIndex] = useState<number | null>(null);
+  const [selectedFrameElement, setSelectedFrameElement] = useState<FrameElement | null>(null);
+  const [cropMode, setCropMode] = useState(false);
+  const [frameGesture, setFrameGesture] = useState<FrameGesture | null>(null);
+  const frameCanvasRef = useRef<HTMLDivElement>(null);
   const [palette, setPalette] = useState<Palette>({
     background: "#111927",
     accent: "#4B91DC",
@@ -352,6 +760,19 @@ export default function Home() {
     Object.values(imagePreviewUrls).forEach((url) => URL.revokeObjectURL(url));
   }, [imagePreviewUrls]);
 
+  useEffect(() => {
+    if (editingSceneIndex === null) return;
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        setEditingSceneIndex(null);
+        setSelectedFrameElement(null);
+        setFrameGesture(null);
+      }
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [editingSceneIndex]);
+
   function startNewVideo() {
     setSelectedEntryId(null);
     setEditingHistoryEntryId(null);
@@ -375,6 +796,7 @@ export default function Home() {
     setContentTextSize(28);
     setFormStep(1);
     setAspectRatio("16:9");
+    setVideoResolution("1080p");
     setTone("Professional");
     setBackgroundMusic(true);
     setAudioSource("builtin");
@@ -383,6 +805,9 @@ export default function Home() {
     setRenamingId(null);
     setDraftProduct(null);
     setStoryboard(null);
+    setEditingSceneIndex(null);
+    setSelectedFrameElement(null);
+    setFrameGesture(null);
     setManualNarration({});
     setImagePreviewUrls({});
   }
@@ -414,6 +839,7 @@ export default function Home() {
           ? entry.aspect_ratio
           : "16:9",
     );
+    setVideoResolution(isVideoResolution(product.video_resolution) ? product.video_resolution : "1080p");
     if (product.palette) setPalette(product.palette);
     setManualNarration({});
     setImagePreviewUrls({});
@@ -447,6 +873,106 @@ export default function Home() {
       });
       return { ...current, scenes };
     });
+  }
+
+  function openFrameEditor(index: number) {
+    if (!storyboard) return;
+    const scene = storyboard.scenes[index];
+    updateScene(index, {
+      image_bounds: scene.image_filename
+        ? scene.image_bounds || getDefaultBounds(scene.layout, "image")
+        : null,
+      text_bounds: scene.text_bounds || getDefaultBounds(scene.layout, "text"),
+    });
+    setEditingSceneIndex(index);
+    setSelectedFrameElement(null);
+    setCropMode(false);
+  }
+
+  function resetFramePositions() {
+    if (editingSceneIndex === null || !storyboard) return;
+    const scene = storyboard.scenes[editingSceneIndex];
+    updateScene(editingSceneIndex, {
+      image_bounds: scene.image_filename ? getDefaultBounds(scene.layout, "image") : null,
+      text_bounds: getDefaultBounds(scene.layout, "text"),
+      image_crop: null,
+    });
+    setSelectedFrameElement(null);
+    setCropMode(false);
+  }
+
+  function startFrameGesture(
+    event: ReactPointerEvent<HTMLElement>,
+    sceneIndex: number,
+    element: FrameElement,
+    mode: FrameGestureMode,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    const canvas = frameCanvasRef.current;
+    const scene = storyboard?.scenes[sceneIndex];
+    if (!canvas || !scene) return;
+    const rect = canvas.getBoundingClientRect();
+    const bounds = element === "image"
+      ? scene.image_bounds || getDefaultBounds(scene.layout, "image")
+      : scene.text_bounds || getDefaultBounds(scene.layout, "text");
+    setSelectedFrameElement(element);
+    setFrameGesture({
+      pointerId: event.pointerId,
+      sceneIndex,
+      element,
+      mode,
+      startX: event.clientX,
+      startY: event.clientY,
+      canvasWidth: rect.width,
+      canvasHeight: rect.height,
+      bounds,
+      crop: scene.image_crop || DEFAULT_FRAME_CROP,
+    });
+  }
+
+  function moveFrameGesture(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!frameGesture || event.pointerId !== frameGesture.pointerId) return;
+    const deltaX = (event.clientX - frameGesture.startX) / frameGesture.canvasWidth;
+    const deltaY = (event.clientY - frameGesture.startY) / frameGesture.canvasHeight;
+    if (frameGesture.mode === "crop") {
+      const sensitivity = Math.max(0.25, (frameGesture.crop.zoom - 1) / 2);
+      updateScene(frameGesture.sceneIndex, {
+        image_crop: {
+          ...frameGesture.crop,
+          x: Math.max(-1, Math.min(1, frameGesture.crop.x - deltaX / (frameGesture.bounds.width * sensitivity))),
+          y: Math.max(-1, Math.min(1, frameGesture.crop.y - deltaY / (frameGesture.bounds.height * sensitivity))),
+        },
+      });
+      return;
+    }
+    const minimumSize = 0.08;
+    const start = frameGesture.bounds;
+    const bounds = frameGesture.mode === "move"
+      ? {
+          ...start,
+          x: Math.max(0, Math.min(1 - start.width, start.x + deltaX)),
+          y: Math.max(0, Math.min(1 - start.height, start.y + deltaY)),
+        }
+      : {
+          ...start,
+          width: Math.max(minimumSize, Math.min(1 - start.x, start.width + deltaX)),
+          height: Math.max(minimumSize, Math.min(1 - start.y, start.height + deltaY)),
+        };
+    updateScene(frameGesture.sceneIndex, {
+      [frameGesture.element === "image" ? "image_bounds" : "text_bounds"]: bounds,
+    });
+  }
+
+  function endFrameGesture(event: ReactPointerEvent<HTMLDivElement>) {
+    if (frameGesture && event.pointerId === frameGesture.pointerId) setFrameGesture(null);
+  }
+
+  function closeFrameEditor() {
+    setEditingSceneIndex(null);
+    setSelectedFrameElement(null);
+    setFrameGesture(null);
+    setCropMode(false);
   }
 
   function syncNarration(index: number) {
@@ -608,6 +1134,7 @@ export default function Home() {
         content_font_family: contentFontFamily,
         content_text_size: contentTextSize,
         aspect_ratio: aspectRatio,
+        video_resolution: videoResolution,
         tone,
         call_to_action: callToAction.trim(),
         image_files: uploadedImages,
@@ -741,6 +1268,7 @@ export default function Home() {
           <div><span>Tone</span><strong>{input.tone || "Not recorded"}</strong></div>
           <div><span>Duration</span><strong>{input.video_duration_seconds ? `${input.video_duration_seconds} seconds` : "Not recorded"}</strong></div>
           <div><span>Aspect ratio</span><strong>{input.aspect_ratio || entry.aspect_ratio || "Not recorded"}</strong></div>
+          <div><span>Resolution</span><strong>{input.video_resolution || "Not recorded"}</strong></div>
           <div><span>Voiceover</span><strong>{input.voiceover === undefined ? "Not recorded" : input.voiceover ? "Enabled" : "Disabled"}</strong></div>
           <div><span>Background music</span><strong>{input.background_music === undefined ? "Not recorded" : input.background_music ? "Enabled" : "Disabled"}</strong></div>
           <div><span>Target audience</span><strong>{input.target_audience || "Not specified"}</strong></div>
@@ -888,6 +1416,7 @@ export default function Home() {
               <div className="detail-meta-row">
                 <span>{selectedEntry.duration_seconds > 0 ? `${selectedEntry.duration_seconds}s` : "Duration unavailable"}</span>
                 <span>{selectedEntry.aspect_ratio || "Aspect ratio unavailable"}</span>
+                <span>{selectedEntry.input_data.video_resolution || "Resolution unavailable"}</span>
                 <span>{selectedEntry.product_name}</span>
               </div>
             </div>
@@ -910,7 +1439,7 @@ export default function Home() {
               <h2>{editingHistoryEntryId ? "Edit the rendered video" : "Review your storyboard"}</h2>
               <p>{editingHistoryEntryId
                 ? "Make frame changes and render a revised copy. Saved images and storyboard are reused; the MP4 must be encoded again because its scenes and transitions are combined. Your existing video will remain in History."
-                : "Choose an image and edit the visible text or narration for each scene. Approving this storyboard starts video rendering."}</p>
+                : "Click a frame to enlarge it, then double-click text to edit it in place. Choose an image or update narration below."}</p>
             </div>
 
             <section className="form-panel review-palette-panel">
@@ -921,6 +1450,24 @@ export default function Home() {
 
             <section className="form-panel review-typography-panel">
               <div className="form-panel-heading"><span>Aa</span><h2>Typography</h2></div>
+              <label className="scene-field-label" htmlFor="review-video-resolution">Video resolution</label>
+              <select
+                id="review-video-resolution"
+                value={isVideoResolution(draftProduct.video_resolution) ? draftProduct.video_resolution : "1080p"}
+                onChange={(event) => {
+                  const selectedResolution = event.target.value;
+                  if (isVideoResolution(selectedResolution)) {
+                    setVideoResolution(selectedResolution);
+                    setDraftProduct((current) => current ? { ...current, video_resolution: selectedResolution } : current);
+                  }
+                }}
+              >
+                <option value="480p">480p</option>
+                <option value="720p">720p</option>
+                <option value="1080p">1080p (Full HD)</option>
+                <option value="1440p">1440p (QHD)</option>
+                <option value="2160p">2160p (4K)</option>
+              </select>
               <label className="scene-field-label" htmlFor="review-header-font">Header font family</label>
               <select
                 id="review-header-font"
@@ -993,20 +1540,9 @@ export default function Home() {
                 const imageUrl = scene.image_filename
                   ? imagePreviewUrls[scene.image_filename] || getImageUrl(scene.image_filename)
                   : "";
-                const previewLayout = scene.image_filename ? scene.layout : "full_screen_overlay";
-                const isSplitLayout = previewLayout !== "full_screen_overlay";
-                const isCardLayout = [
-                  "square_split_cards",
-                  "landscape_image_banner",
-                  "landscape_split_cards",
-                  "portrait_split_cards",
-                ].includes(previewLayout);
                 const aspectRatio = isAspectRatio(draftProduct.aspect_ratio)
                   ? draftProduct.aspect_ratio
                   : "16:9";
-                const aspectLayouts = LAYOUT_OPTIONS_BY_ASPECT_RATIO[aspectRatio];
-                const previewSize = PREVIEW_SIZE_BY_ASPECT_RATIO[aspectRatio];
-                const previewFontScale = previewSize.scale;
                 const previewHeaderFont = draftProduct.header_font_family || draftProduct.font_family || headerFontFamily;
                 const previewHeaderSize = draftProduct.header_text_size || draftProduct.text_size || headerTextSize;
                 const previewContentFont = draftProduct.content_font_family || draftProduct.font_family || contentFontFamily;
@@ -1017,94 +1553,41 @@ export default function Home() {
                       <div><span>SCENE {index + 1}</span><strong>{scene.duration_seconds.toFixed(1)} seconds</strong></div>
                       {scene.is_call_to_action && <small>Final call to action</small>}
                     </div>
-                    <div
-                      className={`scene-preview layout-${previewLayout}`}
-                      style={{
-                        aspectRatio: `${previewSize.width} / ${previewSize.height}`,
-                        maxWidth: `${previewSize.maxWidth}px`,
-                        backgroundColor: palette.background,
-                        color: palette.text,
-                        borderColor: palette.accent,
-                      }}
+                    <button
+                      type="button"
+                      className="scene-preview-trigger"
+                      aria-label={`Open frame editor for scene ${index + 1}`}
+                      onClick={() => openFrameEditor(index)}
                     >
-                      {imageUrl ? <Image src={imageUrl} alt={`Scene ${index + 1} image`} width={640} height={360} unoptimized /> : <div className="scene-preview-empty">Designed text slide</div>}
-                      <div
-                        className="scene-preview-copy"
-                        style={{
-                          backgroundColor: isSplitLayout ? palette.background : `${palette.background}E0`,
-                          borderColor: isCardLayout ? palette.accent : "transparent",
-                        }}
-                      >
-                        <strong style={{
-                          fontFamily: FONT_FAMILY_STACKS[previewHeaderFont],
-                          fontSize: `${Math.max(9, previewHeaderSize * previewFontScale)}px`,
-                        }}>{scene.title || "Scene title"}</strong>
-                        {scene.caption && <span style={{
-                          fontFamily: FONT_FAMILY_STACKS[previewContentFont],
-                          fontSize: `${Math.max(8, previewContentSize * previewFontScale)}px`,
-                          color: palette.muted,
-                          opacity: 1,
-                        }}>{scene.caption}</span>}
-                        {scene.points.filter(Boolean).length > 0 && (
-                          <ul>{scene.points.filter(Boolean).map((point, pointIndex) => (
-                            <li
-                              key={pointIndex}
-                              style={{
-                                fontFamily: FONT_FAMILY_STACKS[previewContentFont],
-                                fontSize: `${Math.max(8, previewContentSize * previewFontScale)}px`,
-                                color: palette.text,
-                                opacity: 1,
-                              }}
-                            >
-                              <span className="scene-preview-bullet" style={{ backgroundColor: palette.accent }} aria-hidden="true" />
-                              {point}
-                            </li>
-                          ))}</ul>
-                        )}
-                      </div>
-                    </div>
+                      <FrameCanvas
+                        scene={scene}
+                        imageUrl={imageUrl}
+                        aspectRatio={aspectRatio}
+                        palette={palette}
+                        headerFontFamily={previewHeaderFont}
+                        headerTextSize={previewHeaderSize}
+                        contentFontFamily={previewContentFont}
+                        contentTextSize={previewContentSize}
+                      />
+                    </button>
 
                     <label className="scene-field-label">Scene image</label>
                     <select
                       value={scene.image_filename || ""}
-                      onChange={(event) => updateScene(index, { image_filename: event.target.value || null })}
+                      onChange={(event) => {
+                        const selectedImage = event.target.value || null;
+                        updateScene(index, {
+                          image_filename: selectedImage,
+                          image_bounds: selectedImage ? getDefaultBounds(scene.layout, "image") : null,
+                          image_crop: null,
+                        });
+                      }}
                     >
                       <option value="">No image (designed slide)</option>
                       {(draftProduct.image_files || []).map((filename, imageIndex) => (
                         <option key={filename} value={filename}>Image {imageIndex + 1}</option>
                       ))}
                     </select>
-
-                    <label className="scene-field-label">Image and text layout</label>
-                    <select
-                      value={scene.image_filename ? scene.layout : "full_screen_overlay"}
-                      disabled={!scene.image_filename}
-                      onChange={(event) => updateScene(index, { layout: event.target.value as Scene["layout"] })}
-                    >
-                      {!aspectLayouts.some((option) => option.value === scene.layout) && scene.image_filename && (
-                        <option value={scene.layout}>Existing layout ({scene.layout})</option>
-                      )}
-                      {aspectLayouts.map((option) => (
-                        <option key={option.value} value={option.value}>{option.label}</option>
-                      ))}
-                    </select>
-
-                    <label className="scene-field-label">Title</label>
-                    <input value={scene.title} onChange={(event) => updateScene(index, { title: event.target.value })} />
-
-                    <label className="scene-field-label">Caption</label>
-                    <textarea rows={2} value={scene.caption} onChange={(event) => updateScene(index, { caption: event.target.value })} />
-
-                    {!scene.is_call_to_action && (
-                      <>
-                        <label className="scene-field-label">Supporting points (one per line)</label>
-                        <textarea
-                          rows={3}
-                          value={scene.points.join("\n")}
-                          onChange={(event) => updateScene(index, { points: event.target.value.split("\n").slice(0, 4) })}
-                        />
-                      </>
-                    )}
 
                     <label className="scene-field-label">Voiceover narration</label>
                     <textarea
@@ -1115,13 +1598,162 @@ export default function Home() {
                         updateScene(index, { narration: event.target.value });
                       }}
                     />
-                    <button className="scene-sync-button" type="button" onClick={() => syncNarration(index)}>
-                      Use visible text as narration
-                    </button>
                   </article>
                 );
               })}
             </div>
+
+            {editingSceneIndex !== null && (() => {
+              const scene = storyboard.scenes[editingSceneIndex];
+              if (!scene) return null;
+              const editorAspectRatio = isAspectRatio(draftProduct.aspect_ratio)
+                ? draftProduct.aspect_ratio
+                : "16:9";
+              const imageUrl = scene.image_filename
+                ? imagePreviewUrls[scene.image_filename] || getImageUrl(scene.image_filename)
+                : "";
+              return (
+                <div
+                  className="frame-editor-backdrop"
+                  onMouseDown={(event) => {
+                    if (event.target === event.currentTarget) closeFrameEditor();
+                  }}
+                >
+                  <section
+                    className="frame-editor-dialog"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="frame-editor-title"
+                  >
+                    <header className="frame-editor-heading">
+                      <div>
+                        <h2 id="frame-editor-title">Edit scene {editingSceneIndex + 1}</h2>
+                        <p>Drag or resize the image and text box. Double-click text to edit it, then click away to save. Crop image lets you zoom and reposition the crop.</p>
+                      </div>
+                      <button type="button" className="frame-editor-close" onClick={closeFrameEditor} aria-label="Close frame editor">×</button>
+                    </header>
+                    <div className="frame-editor-controls">
+                      <div>
+                        <label className="scene-field-label" htmlFor="frame-editor-layout">Image and text layout</label>
+                        <select
+                          id="frame-editor-layout"
+                          value={scene.image_filename ? scene.layout : "full_screen_overlay"}
+                          disabled={!scene.image_filename}
+                          onChange={(event) => {
+                            const selectedLayout = event.target.value as SceneLayout;
+                            updateScene(editingSceneIndex, {
+                              layout: selectedLayout,
+                              image_bounds: scene.image_filename ? getDefaultBounds(selectedLayout, "image") : null,
+                              text_bounds: getDefaultBounds(selectedLayout, "text"),
+                              image_crop: null,
+                            });
+                          }}
+                        >
+                          {!LAYOUT_OPTIONS_BY_ASPECT_RATIO[editorAspectRatio].some((option) => option.value === scene.layout) && scene.image_filename && (
+                            <option value={scene.layout}>Existing layout ({scene.layout})</option>
+                          )}
+                          {LAYOUT_OPTIONS_BY_ASPECT_RATIO[editorAspectRatio].map((option) => (
+                            <option key={option.value} value={option.value}>{option.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <button className="scene-sync-button" type="button" onClick={() => syncNarration(editingSceneIndex)}>
+                        Use visible text as narration
+                      </button>
+                      <div className="frame-crop-controls">
+                        <button
+                          className="scene-sync-button"
+                          type="button"
+                          disabled={!scene.image_filename}
+                          onClick={() => {
+                            if (cropMode) {
+                              setCropMode(false);
+                              setSelectedFrameElement(null);
+                              setFrameGesture(null);
+                              return;
+                            }
+                            updateScene(editingSceneIndex, {
+                              image_crop: scene.image_crop || DEFAULT_FRAME_CROP,
+                            });
+                            setCropMode(true);
+                            setSelectedFrameElement("image");
+                          }}
+                        >
+                          {cropMode ? "Finish crop" : "Crop image"}
+                        </button>
+                        {cropMode && (
+                          <label className="frame-crop-zoom">
+                            <span>Zoom: {Math.round((scene.image_crop?.zoom || 1) * 100)}%</span>
+                            <input
+                              type="range"
+                              min="1"
+                              max="4"
+                              step="0.05"
+                              value={scene.image_crop?.zoom || 1}
+                              onChange={(event) => {
+                                const crop = scene.image_crop || DEFAULT_FRAME_CROP;
+                                updateScene(editingSceneIndex, {
+                                  image_crop: { ...crop, zoom: Number(event.target.value) },
+                                });
+                              }}
+                            />
+                          </label>
+                        )}
+                        {scene.image_crop && !cropMode && (
+                          <button
+                            className="scene-sync-button"
+                            type="button"
+                            onClick={() => {
+                              updateScene(editingSceneIndex, { image_crop: null });
+                              setSelectedFrameElement(null);
+                            }}
+                          >
+                            Reset crop
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="frame-editor-stage">
+                      <FrameCanvas
+                        scene={scene}
+                        imageUrl={imageUrl}
+                        aspectRatio={editorAspectRatio}
+                        palette={palette}
+                        headerFontFamily={draftProduct.header_font_family || draftProduct.font_family || headerFontFamily}
+                        headerTextSize={draftProduct.header_text_size || draftProduct.text_size || headerTextSize}
+                        contentFontFamily={draftProduct.content_font_family || draftProduct.font_family || contentFontFamily}
+                        contentTextSize={draftProduct.content_text_size || contentTextSize}
+                        large
+                        interactive
+                        cropMode={cropMode}
+                        selectedElement={selectedFrameElement}
+                        canvasRef={frameCanvasRef}
+                        onElementPointerDown={(event, element, mode) => (
+                          startFrameGesture(event, editingSceneIndex, element, mode)
+                        )}
+                        onCanvasPointerMove={moveFrameGesture}
+                        onCanvasPointerUp={endFrameGesture}
+                        onTextChange={(field, value, pointIndex) => {
+                          if (field === "points" && pointIndex !== undefined) {
+                            updateScene(editingSceneIndex, {
+                              points: scene.points.map((point, index) => index === pointIndex ? value : point),
+                            });
+                          } else if (field === "title") {
+                            updateScene(editingSceneIndex, { title: value });
+                          } else if (field === "caption") {
+                            updateScene(editingSceneIndex, { caption: value });
+                          }
+                        }}
+                      />
+                    </div>
+                    <footer className="frame-editor-actions">
+                      <button type="button" className="topbar-new-button" onClick={resetFramePositions}>Reset to layout</button>
+                      <button type="button" className="generate-video-button" onClick={closeFrameEditor}>Done</button>
+                    </footer>
+                  </section>
+                </div>
+              );
+            })()}
 
             {error && <div className="studio-error">{error}</div>}
 
@@ -1229,6 +1861,18 @@ export default function Home() {
                 }}>
                   <option>16:9</option><option>9:16</option><option>1:1</option>
                 </select>
+
+                <label htmlFor="video-resolution">Video resolution</label>
+                <select id="video-resolution" value={videoResolution} onChange={(event) => {
+                  if (isVideoResolution(event.target.value)) setVideoResolution(event.target.value);
+                }}>
+                  <option value="480p">480p</option>
+                  <option value="720p">720p</option>
+                  <option value="1080p">1080p (Full HD)</option>
+                  <option value="1440p">1440p (QHD)</option>
+                  <option value="2160p">2160p (4K)</option>
+                </select>
+                <p className="form-help">Higher resolutions create larger files and take longer to render.</p>
 
                 <label htmlFor="video-tone">Tone</label>
                 <select id="video-tone" value={tone} onChange={(event) => setTone(event.target.value)}>

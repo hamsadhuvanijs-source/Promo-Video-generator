@@ -17,7 +17,7 @@ from services.asset_manager import IMAGE_DIR, save_uploaded_image, download_imag
 from services.audio_generator import generate_voiceover, mix_audio_tracks
 from services.scene_generator import generate_scenes
 from services.storyboard_validator import validate_storyboard
-from services.video_renderer import render_video, resolve_palette, resolve_style
+from services.video_renderer import get_video_dimensions, render_video, resolve_palette, resolve_style
 from services.history_manager import get_history, get_history_entry, rename_history_entry, save_history_entry
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -353,6 +353,7 @@ async def _render_and_save_video(
         render_video,
         storyboard=storyboard,
         aspect_ratio=product.aspect_ratio,
+        video_resolution=product.video_resolution,
         output_filename=video_filename,
         audio_path=audio_path,
         expected_duration=selected_duration,
@@ -377,6 +378,7 @@ async def _render_and_save_video(
         video_filename=video_filename,
         storyboard=storyboard,
     )
+    video_dimensions = get_video_dimensions(product.aspect_ratio, product.video_resolution)
     _set_generation_progress(
         generation_id,
         100,
@@ -392,6 +394,9 @@ async def _render_and_save_video(
             "download_url": f"/videos/{video_filename}",
             "duration_seconds": product.video_duration_seconds,
             "aspect_ratio": product.aspect_ratio,
+            "resolution": product.video_resolution,
+            "width": video_dimensions[0],
+            "height": video_dimensions[1],
         },
         "storyboard": storyboard,
         "history_id": history_entry["id"],
@@ -503,6 +508,7 @@ async def create_edited_history_video(
             "header_text_size": request.product.header_text_size,
             "content_font_family": request.product.content_font_family,
             "content_text_size": request.product.content_text_size,
+            "video_resolution": request.product.video_resolution,
         })
         # History already contains the resolved filenames; don't download source URLs again.
         product = product.model_copy(update={"image_urls": []})

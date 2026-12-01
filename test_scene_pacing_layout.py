@@ -5,10 +5,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
+from pydantic import ValidationError
 
 from models.product import ProductInput
 from models.storyboard import (
     SUPPORTED_LAYOUTS_BY_ASPECT_RATIO,
+    FrameBounds,
     Scene,
     Storyboard,
 )
@@ -24,6 +26,8 @@ from services.video_renderer import (
     _image_panel_geometry,
     create_scene_clip,
     create_scene_image,
+    get_video_dimensions,
+    load_cropped_product_image,
     load_product_image,
     resolve_style,
 )
@@ -215,6 +219,87 @@ class SceneLayoutTests(unittest.TestCase):
                 self.assertLessEqual(image_y + image_size[1], height)
                 self.assertLessEqual(text_x + text_w, width)
                 self.assertLessEqual(text_y + text_h, height)
+
+    def test_video_resolution_dimensions_preserve_each_aspect_ratio(self):
+        expected_dimensions = {
+            ("16:9", "480p"): (854, 480),
+            ("16:9", "720p"): (1280, 720),
+            ("16:9", "1080p"): (1920, 1080),
+            ("16:9", "1440p"): (2560, 1440),
+            ("16:9", "2160p"): (3840, 2160),
+            ("9:16", "480p"): (480, 854),
+            ("9:16", "720p"): (720, 1280),
+            ("9:16", "1080p"): (1080, 1920),
+            ("9:16", "1440p"): (1440, 2560),
+            ("9:16", "2160p"): (2160, 3840),
+            ("1:1", "480p"): (480, 480),
+            ("1:1", "720p"): (720, 720),
+            ("1:1", "1080p"): (1080, 1080),
+            ("1:1", "1440p"): (1440, 1440),
+            ("1:1", "2160p"): (2160, 2160),
+        }
+        for selection, dimensions in expected_dimensions.items():
+            with self.subTest(selection=selection):
+                self.assertEqual(get_video_dimensions(*selection), dimensions)
+
+    def test_video_resolution_dimensions_reject_unsupported_values(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported video resolution"):
+            get_video_dimensions("16:9", "8k")
+        with self.assertRaisesRegex(ValueError, "Unsupported aspect ratio"):
+            get_video_dimensions("4:3", "1080p")
+
+    def test_frame_bounds_are_validated_and_applied_by_renderer(self):
+        bounds = FrameBounds(x=0.25, y=0.25, width=0.25, height=0.25)
+        with self.assertRaises(ValidationError):
+            FrameBounds(x=0.8, y=0.2, width=0.3, height=0.4)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            Image.new("RGB", (20, 20), (220, 20, 20)).save(Path(temp_dir) / "product.png")
+            scene = make_scene(image="product.png", layout="square_split_left").model_dump()
+            scene["image_bounds"] = bounds.model_dump()
+            scene["text_bounds"] = FrameBounds(x=0.7, y=0.1, width=0.25, height=0.8).model_dump()
+            with patch("services.video_renderer.IMAGE_DIR", Path(temp_dir)):
+                frame = create_scene_image(scene, (160, 160))
+
+        self.assertEqual(frame.getpixel((50, 50)), (220, 20, 20))
+        self.assertEqual(frame.getpixel((10, 10)), (17, 25, 39))
+
+    def test_frame_crop_is_validated_and_applied_by_renderer(self):
+        with self.assertRaises(ValidationError):
+            Scene(
+                **{
+                    **make_scene().model_dump(),
+                    "image_crop": {"zoom": 4.1, "x": 0, "y": 0},
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image = Image.new("RGB", (20, 10))
+            for x in range(20):
+                color = (220, 20, 20) if x < 10 else (20, 20, 220)
+                for y in range(10):
+                    image.putpixel((x, y), color)
+            image.save(Path(temp_dir) / "product.png")
+            with patch("services.video_renderer.IMAGE_DIR", Path(temp_dir)):
+                left_crop = load_cropped_product_image(
+                    "product.png",
+                    (10, 10),
+                    {"zoom": 1, "x": -1, "y": 0},
+                )
+                right_crop = load_cropped_product_image(
+                    "product.png",
+                    (10, 10),
+                    {"zoom": 1, "x": 1, "y": 0},
+                )
+                scene = make_scene(image="product.png", layout="split_right").model_dump()
+                scene["image_bounds"] = FrameBounds(x=0.5, y=0, width=0.5, height=1).model_dump()
+                scene["text_bounds"] = FrameBounds(x=0, y=0, width=0.5, height=1).model_dump()
+                scene["image_crop"] = {"zoom": 1, "x": 1, "y": 0}
+                rendered_frame = create_scene_image(scene, (20, 20))
+
+        self.assertEqual(left_crop.getpixel((5, 5)), (220, 20, 20))
+        self.assertEqual(right_crop.getpixel((5, 5)), (20, 20, 220))
+        self.assertEqual(rendered_frame.getpixel((15, 10)), (20, 20, 220))
 
     def test_layout_balancing_varies_repeated_image_scenes(self):
         storyboard = make_storyboard(10, 65)
