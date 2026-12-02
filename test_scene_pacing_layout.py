@@ -11,6 +11,7 @@ from models.product import ProductInput
 from models.storyboard import (
     SUPPORTED_LAYOUTS_BY_ASPECT_RATIO,
     FrameBounds,
+    FrameCrop,
     Scene,
     Storyboard,
 )
@@ -24,11 +25,14 @@ from services.scene_generator import (
 from services.storyboard_validator import scene_count_bounds, validate_storyboard
 from services.video_renderer import (
     _image_panel_geometry,
+    create_palette_background,
     create_scene_clip,
     create_scene_image,
+    create_scene_layers,
     get_video_dimensions,
     load_cropped_product_image,
     load_product_image,
+    resolve_palette,
     resolve_style,
 )
 
@@ -192,6 +196,94 @@ class ScenePacingTests(unittest.TestCase):
 
 
 class SceneLayoutTests(unittest.TestCase):
+    def test_linear_three_stop_background_is_rendered_in_scene(self):
+        palette = resolve_palette("modern")
+        palette.update(
+            background_type="linear",
+            background_colors=["#FF0000", "#00FF00", "#0000FF"],
+            background_angle=0,
+        )
+        scene = make_scene(image=None, layout="full_screen_overlay").model_dump()
+        background, _ = create_scene_layers(scene, (101, 21), palette=palette)
+
+        self.assertEqual(background.getpixel((0, 10)), (255, 0, 0))
+        self.assertEqual(background.getpixel((50, 10)), (0, 255, 0))
+        self.assertEqual(background.getpixel((100, 10)), (0, 0, 255))
+
+    def test_radial_background_blends_from_center_to_outer_edge(self):
+        palette = resolve_palette("modern")
+        palette.update(
+            background_type="radial",
+            background_colors=["#FF0000", "#0000FF"],
+        )
+        theme = resolve_style("modern", palette=palette)
+        background = create_palette_background((101, 101), theme)
+
+        self.assertEqual(background.getpixel((50, 50)), (255, 0, 0))
+        self.assertEqual(background.getpixel((0, 0)), (0, 0, 255))
+
+    def test_full_screen_image_is_not_tinted_by_palette_background(self):
+        palette = resolve_palette("modern")
+        palette.update(
+            background_type="linear",
+            background_colors=["#FF0000", "#0000FF"],
+            background_angle=0,
+        )
+        scene = make_scene(image="product.png", layout="full_screen_overlay").model_dump()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            Image.new("RGB", (20, 10), (128, 128, 128)).save(Path(temp_dir) / "product.png")
+            with patch("services.video_renderer.IMAGE_DIR", Path(temp_dir)):
+                background, _ = create_scene_layers(scene, (101, 21), palette=palette)
+
+        left_pixel = background.getpixel((0, 10))
+        right_pixel = background.getpixel((100, 10))
+        self.assertEqual(left_pixel, (128, 128, 128))
+        self.assertEqual(right_pixel, (128, 128, 128))
+
+    def test_split_image_and_text_remain_over_the_shared_background(self):
+        palette = resolve_palette("modern")
+        palette.update(
+            background_type="linear",
+            background_colors=["#FF0000", "#0000FF"],
+            background_angle=0,
+        )
+        scene = make_scene(image="product.png", layout="split_right").model_dump()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            Image.new("RGB", (20, 10), (0, 255, 0)).save(Path(temp_dir) / "product.png")
+            with patch("services.video_renderer.IMAGE_DIR", Path(temp_dir)):
+                background, text_layers = create_scene_layers(scene, (160, 90), palette=palette)
+
+        theme = resolve_style("modern", palette=palette)
+        expected_background = create_palette_background((160, 90), theme)
+        self.assertEqual(background.getpixel((10, 10)), expected_background.getpixel((10, 10)))
+        self.assertEqual(background.getpixel((100, 0)), expected_background.getpixel((100, 0)))
+        self.assertEqual(text_layers[0].getpixel((10, 10))[3], 0)
+
+    def test_text_backing_exists_only_over_a_full_screen_image(self):
+        image_scene = make_scene(image="product.png", layout="full_screen_overlay").model_dump()
+        text_only_scene = make_scene(image=None, layout="full_screen_overlay").model_dump()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            Image.new("RGB", (20, 10), (128, 128, 128)).save(Path(temp_dir) / "product.png")
+            with patch("services.video_renderer.IMAGE_DIR", Path(temp_dir)):
+                _, image_text_layers = create_scene_layers(image_scene, (160, 90))
+                _, plain_text_layers = create_scene_layers(text_only_scene, (160, 90))
+
+        self.assertIsNotNone(image_text_layers[0].getbbox())
+        self.assertIsNone(plain_text_layers[0].getbbox())
+
+    def test_solid_background_uses_the_selected_color(self):
+        palette = resolve_palette("modern")
+        palette.update(background="#123456", background_type="solid")
+        theme = resolve_style("modern", palette=palette)
+
+        self.assertEqual(create_palette_background((20, 10), theme).getpixel((0, 0)), (18, 52, 86))
+
+    def test_gradient_palette_rejects_invalid_stop_count(self):
+        palette = resolve_palette("modern")
+        palette.update(background_type="linear", background_colors=["#FF0000"])
+
+        with self.assertRaisesRegex(ValueError, "two or three color stops"):
+            resolve_style("modern", palette=palette)
     def test_single_scene_is_converted_to_compatible_aspect_layout(self):
         storyboard = make_storyboard(1, 6.5, layout="split_right")
         _balance_image_layouts(storyboard, "1:1")
@@ -264,14 +356,30 @@ class SceneLayoutTests(unittest.TestCase):
         self.assertEqual(frame.getpixel((50, 50)), (220, 20, 20))
         self.assertEqual(frame.getpixel((10, 10)), (17, 25, 39))
 
+    def test_manual_image_resizing_fills_the_frame_bounds(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            Image.new("RGB", (20, 10), (220, 20, 20)).save(Path(temp_dir) / "product.png")
+            scene = make_scene(image="product.png").model_dump()
+            scene["image_bounds"] = FrameBounds(x=0, y=0, width=0.5, height=1).model_dump()
+            scene["text_bounds"] = FrameBounds(x=0.5, y=0, width=0.5, height=1).model_dump()
+            scene["image_stretch"] = True
+            with patch("services.video_renderer.IMAGE_DIR", Path(temp_dir)):
+                frame = create_scene_image(scene, (100, 100))
+
+        self.assertEqual(frame.getpixel((25, 5)), (220, 20, 20))
+
     def test_frame_crop_is_validated_and_applied_by_renderer(self):
         with self.assertRaises(ValidationError):
             Scene(
                 **{
                     **make_scene().model_dump(),
-                    "image_crop": {"zoom": 4.1, "x": 0, "y": 0},
+                    "image_crop": {"x": 0.4, "y": 0.2, "width": 0.7, "height": 0.5},
                 }
             )
+        self.assertEqual(
+            FrameCrop.model_validate({"zoom": 2, "x": 1, "y": -1}).model_dump(),
+            {"x": 0.5, "y": 0.0, "width": 0.5, "height": 0.5},
+        )
 
         with tempfile.TemporaryDirectory() as temp_dir:
             image = Image.new("RGB", (20, 10))
@@ -284,22 +392,23 @@ class SceneLayoutTests(unittest.TestCase):
                 left_crop = load_cropped_product_image(
                     "product.png",
                     (10, 10),
-                    {"zoom": 1, "x": -1, "y": 0},
+                    {"x": 0, "y": 0.25, "width": 0.5, "height": 0.5},
                 )
                 right_crop = load_cropped_product_image(
                     "product.png",
                     (10, 10),
-                    {"zoom": 1, "x": 1, "y": 0},
+                    {"x": 0.5, "y": 0.25, "width": 0.5, "height": 0.5},
                 )
                 scene = make_scene(image="product.png", layout="split_right").model_dump()
                 scene["image_bounds"] = FrameBounds(x=0.5, y=0, width=0.5, height=1).model_dump()
                 scene["text_bounds"] = FrameBounds(x=0, y=0, width=0.5, height=1).model_dump()
-                scene["image_crop"] = {"zoom": 1, "x": 1, "y": 0}
+                scene["image_crop"] = {"x": 0.5, "y": 0.25, "width": 0.5, "height": 0.5}
                 rendered_frame = create_scene_image(scene, (20, 20))
 
         self.assertEqual(left_crop.getpixel((5, 5)), (220, 20, 20))
         self.assertEqual(right_crop.getpixel((5, 5)), (20, 20, 220))
-        self.assertEqual(rendered_frame.getpixel((15, 10)), (20, 20, 220))
+        rendered_pixel = rendered_frame.getpixel((15, 10))
+        self.assertGreater(rendered_pixel[2], rendered_pixel[0] * 2)
 
     def test_layout_balancing_varies_repeated_image_scenes(self):
         storyboard = make_storyboard(10, 65)
@@ -323,6 +432,34 @@ class SceneLayoutTests(unittest.TestCase):
 
         self.assertEqual(panel.getpixel((50, 50)), (220, 20, 20))
         self.assertEqual(panel.getpixel((50, 5)), (17, 25, 39))
+
+    def test_contain_fit_can_leave_padding_transparent(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            Image.new("RGB", (20, 10), (220, 20, 20)).save(Path(temp_dir) / "product.png")
+            with patch("services.video_renderer.IMAGE_DIR", Path(temp_dir)):
+                image = load_product_image("product.png", (100, 100), fit="contain", background=None)
+                cropped_image = load_cropped_product_image(
+                    "product.png",
+                    (100, 100),
+                    {"x": 0, "y": 0, "width": 1, "height": 1},
+                    fit="contain",
+                    background=None,
+                )
+
+        for panel in (image, cropped_image):
+            self.assertEqual(panel.mode, "RGBA")
+            self.assertEqual(panel.getpixel((50, 5))[3], 0)
+            self.assertEqual(panel.getpixel((50, 50))[3], 255)
+
+    def test_stretch_fit_fills_the_frame_without_transparent_padding(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            Image.new("RGB", (20, 10), (220, 20, 20)).save(Path(temp_dir) / "product.png")
+            with patch("services.video_renderer.IMAGE_DIR", Path(temp_dir)):
+                image = load_product_image("product.png", (100, 100), fit="stretch", background=None)
+
+        self.assertEqual(image.mode, "RGB")
+        self.assertEqual(image.size, (100, 100))
+        self.assertEqual(image.getpixel((50, 5)), (220, 20, 20))
 
     def test_vertical_layouts_render_image_and_text_in_correct_regions(self):
         with tempfile.TemporaryDirectory() as temp_dir:

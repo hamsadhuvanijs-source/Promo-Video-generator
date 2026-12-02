@@ -59,9 +59,34 @@ class FrameBounds(BaseModel):
 
 
 class FrameCrop(BaseModel):
-    zoom: float = Field(default=1, ge=1, le=4)
-    x: float = Field(default=0, ge=-1, le=1)
-    y: float = Field(default=0, ge=-1, le=1)
+    x: float = Field(default=0, ge=0, le=1)
+    y: float = Field(default=0, ge=0, le=1)
+    width: float = Field(default=1, gt=0, le=1)
+    height: float = Field(default=1, gt=0, le=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def convert_legacy_crop(cls, value):
+        if not isinstance(value, dict) or "zoom" not in value or "width" in value:
+            return value
+        zoom = float(value["zoom"])
+        center_x = float(value.get("x", 0))
+        center_y = float(value.get("y", 0))
+        if not 1 <= zoom <= 4 or not -1 <= center_x <= 1 or not -1 <= center_y <= 1:
+            raise ValueError("Invalid legacy frame crop.")
+        width = 1 / zoom
+        return {
+            "x": (1 - width) * (center_x + 1) / 2,
+            "y": (1 - width) * (center_y + 1) / 2,
+            "width": width,
+            "height": width,
+        }
+
+    @model_validator(mode="after")
+    def keep_crop_inside_image(self):
+        if self.x + self.width > 1 or self.y + self.height > 1:
+            raise ValueError("Frame crop must stay inside the image.")
+        return self
 
 
 class Scene(BaseModel):
@@ -80,6 +105,7 @@ class Scene(BaseModel):
     transition: Literal["crossfade", "slide_left", "slide_right", "slide_up", "slide_down", "wipe_left", "wipe_right", "zoom"] = "crossfade"
     narration: str
     image_bounds: FrameBounds | None = None
+    image_stretch: bool = False
     text_bounds: FrameBounds | None = None
     image_crop: FrameCrop | None = None
     # Marks the final CTA scene so the renderer can keep its slide CTA-only.

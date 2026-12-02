@@ -1,6 +1,6 @@
 from pathlib import Path
 import math
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -168,7 +168,7 @@ def _rgb_to_hex(value: tuple[int, int, int]) -> str:
 def resolve_style(
     style: str | None,
     tone: str | None = None,
-    palette: dict[str, str] | None = None,
+    palette: dict[str, Any] | None = None,
 ) -> dict:
     value = (style or "modern").strip().lower()
     aliases = {
@@ -198,21 +198,53 @@ def resolve_style(
             "text": "text",
             "muted": "muted",
         }
-        if set(palette) != set(palette_fields):
+        required_fields = set(palette_fields)
+        allowed_fields = required_fields | {
+            "background_type",
+            "background_colors",
+            "background_angle",
+        }
+        if not required_fields.issubset(palette) or set(palette) - allowed_fields:
             raise ValueError("Palette must include background, accent, text, and muted colors.")
         for field, theme_key in palette_fields.items():
-            if field in palette:
-                resolved[theme_key] = _hex_to_rgb(palette[field])
+            resolved[theme_key] = _hex_to_rgb(palette[field])
+
+        background_type = palette.get("background_type")
+        if background_type is not None:
+            if not isinstance(background_type, str) or background_type not in {"solid", "linear", "radial"}:
+                raise ValueError("Background type must be solid, linear, or radial.")
+            raw_colors = palette.get("background_colors", [palette["background"], palette["accent"]])
+            if not isinstance(raw_colors, list) or len(raw_colors) not in {2, 3}:
+                raise ValueError("Gradient backgrounds require two or three color stops.")
+            background_colors = [_hex_to_rgb(color) for color in raw_colors]
+            angle = palette.get("background_angle", 0)
+            if type(angle) is not int or not 0 <= angle <= 359:
+                raise ValueError("Background angle must be an integer from 0 to 359.")
+            resolved["background_type"] = background_type
+            resolved["background_colors"] = background_colors
+            resolved["background_angle"] = angle
+            if background_type in {"linear", "radial"}:
+                resolved["panel"] = background_colors[0]
+        elif any(
+            field in palette
+            for field in ("background_colors", "background_angle")
+        ):
+            raise ValueError("Gradient settings require a background type.")
     return resolved
 
 
-def resolve_palette(style: str | None, tone: str | None = None) -> dict[str, str]:
+def resolve_palette(style: str | None, tone: str | None = None) -> dict[str, Any]:
     theme = resolve_style(style, tone)
+    background = _rgb_to_hex(theme["panel"])
+    accent = _rgb_to_hex(theme["accent"])
     return {
-        "background": _rgb_to_hex(theme["panel"]),
-        "accent": _rgb_to_hex(theme["accent"]),
+        "background": background,
+        "accent": accent,
         "text": _rgb_to_hex(theme["text"]),
         "muted": _rgb_to_hex(theme["muted"]),
+        "background_type": "solid",
+        "background_colors": [background, accent],
+        "background_angle": 0,
     }
 
 
@@ -273,7 +305,7 @@ def load_product_image(
     filename: str,
     size: tuple[int, int],
     fit: str = "cover",
-    background: tuple[int, int, int] = (0, 0, 0),
+    background: tuple[int, int, int] | None = (0, 0, 0),
 ):
     if Path(filename).name != filename:
         raise ValueError("Invalid image filename in storyboard.")
@@ -286,12 +318,20 @@ def load_product_image(
             return ImageOps.fit(image, size, method=Image.Resampling.LANCZOS)
         if fit == "contain":
             fitted = ImageOps.contain(image, size, method=Image.Resampling.LANCZOS)
-            canvas = Image.new("RGB", size, background)
+            canvas = Image.new(
+                "RGBA" if background is None else "RGB",
+                size,
+                (0, 0, 0, 0) if background is None else background,
+            )
+            if background is None:
+                fitted = fitted.convert("RGBA")
             canvas.paste(
                 fitted,
                 ((size[0] - fitted.width) // 2, (size[1] - fitted.height) // 2),
             )
             return canvas
+        if fit == "stretch":
+            return image.resize(size, resample=Image.Resampling.LANCZOS)
         raise ValueError(f"Unsupported image fit mode: {fit}")
 
 
@@ -299,6 +339,8 @@ def load_cropped_product_image(
     filename: str,
     size: tuple[int, int],
     crop: dict[str, float],
+    fit: str = "cover",
+    background: tuple[int, int, int] | None = (0, 0, 0),
 ):
     if Path(filename).name != filename:
         raise ValueError("Invalid image filename in storyboard.")
@@ -306,32 +348,46 @@ def load_cropped_product_image(
     if not image_path.is_file():
         raise ValueError(f"Product image not found: {filename}")
 
-    zoom = float(crop.get("zoom", 1))
-    center_x = float(crop.get("x", 0))
-    center_y = float(crop.get("y", 0))
-    if not 1 <= zoom <= 4 or not -1 <= center_x <= 1 or not -1 <= center_y <= 1:
+    crop_x = float(crop.get("x", 0))
+    crop_y = float(crop.get("y", 0))
+    crop_width = float(crop.get("width", 1))
+    crop_height = float(crop.get("height", 1))
+    if (
+        not 0 <= crop_x <= 1
+        or not 0 <= crop_y <= 1
+        or not 0 < crop_width <= 1
+        or not 0 < crop_height <= 1
+        or crop_x + crop_width > 1
+        or crop_y + crop_height > 1
+    ):
         raise ValueError("Invalid image crop in storyboard.")
 
-    with Image.open(image_path) as source:
-        image = ImageOps.exif_transpose(source).convert("RGB")
-        target_width, target_height = size
-        target_ratio = target_width / target_height
-        source_width, source_height = image.size
-        crop_width = max(1, min(source_width, source_height * target_ratio) / zoom)
-        crop_height = max(1, crop_width / target_ratio)
-        left = max(0, min(source_width - crop_width, (source_width - crop_width) * (center_x + 1) / 2))
-        top = max(0, min(source_height - crop_height, (source_height - crop_height) * (center_y + 1) / 2))
-        left_pixel = round(left)
-        top_pixel = round(top)
-        cropped = image.crop(
-            (
-                left_pixel,
-                top_pixel,
-                min(source_width, max(left_pixel + 1, round(left + crop_width))),
-                min(source_height, max(top_pixel + 1, round(top + crop_height))),
-            )
+    base_image = load_product_image(filename, size, fit=fit, background=background)
+    target_width, target_height = size
+    left = round(crop_x * target_width)
+    top = round(crop_y * target_height)
+    right = min(target_width, max(left + 1, round((crop_x + crop_width) * target_width)))
+    bottom = min(target_height, max(top + 1, round((crop_y + crop_height) * target_height)))
+    selected = base_image.crop((left, top, right, bottom))
+    if fit == "cover":
+        return ImageOps.fit(selected, size, method=Image.Resampling.LANCZOS)
+    if fit == "contain":
+        fitted = ImageOps.contain(selected, size, method=Image.Resampling.LANCZOS)
+        canvas = Image.new(
+            "RGBA" if background is None else "RGB",
+            size,
+            (0, 0, 0, 0) if background is None else background,
         )
-        return cropped.resize(size, Image.Resampling.LANCZOS)
+        if background is None:
+            fitted = fitted.convert("RGBA")
+        canvas.paste(
+            fitted,
+            ((size[0] - fitted.width) // 2, (size[1] - fitted.height) // 2),
+        )
+        return canvas
+    if fit == "stretch":
+        return selected.resize(size, resample=Image.Resampling.LANCZOS)
+    raise ValueError(f"Unsupported image fit mode: {fit}")
 
 
 IMAGE_PANEL_LAYOUTS = {
@@ -351,9 +407,6 @@ IMAGE_PANEL_LAYOUTS = {
     "portrait_split_cards",
     "portrait_image_text_rows",
 }
-CARD_LAYOUTS = {"square_split_cards", "landscape_image_banner", "landscape_split_cards", "portrait_split_cards"}
-
-
 def _image_panel_geometry(layout: str, video_size: tuple[int, int]):
     width, height = video_size
     side_layouts = {
@@ -415,7 +468,44 @@ def _pixel_bounds(bounds: dict | None, video_size: tuple[int, int]):
     return left, top, right - left, bottom - top
 
 
+def create_palette_background(video_size: tuple[int, int], theme: dict) -> Image.Image:
+    width, height = video_size
+    background_type = theme.get("background_type")
+    if background_type == "solid":
+        return Image.new("RGB", video_size, theme["panel"])
+    if background_type not in {"linear", "radial"}:
+        return Image.new("RGB", video_size, theme["panel"])
+
+    x_coords, y_coords = np.meshgrid(
+        np.arange(width, dtype=np.float32),
+        np.arange(height, dtype=np.float32),
+    )
+    center_x = (width - 1) / 2
+    center_y = (height - 1) / 2
+    if background_type == "radial":
+        distances = np.sqrt((x_coords - center_x) ** 2 + (y_coords - center_y) ** 2)
+        max_distance = math.sqrt(center_x**2 + center_y**2)
+        positions = distances / max_distance if max_distance else np.zeros_like(distances)
+    else:
+        angle = math.radians(theme.get("background_angle", 0))
+        direction_x = math.cos(angle)
+        direction_y = math.sin(angle)
+        extent = abs(direction_x) * center_x + abs(direction_y) * center_y
+        projection = (x_coords - center_x) * direction_x + (y_coords - center_y) * direction_y
+        positions = (projection + extent) / (2 * extent) if extent else np.zeros_like(projection)
+
+    stops = np.asarray(theme["background_colors"], dtype=np.float32)
+    scaled_positions = np.clip(positions, 0, 1) * (len(stops) - 1)
+    lower_indices = np.minimum(scaled_positions.astype(np.int32), len(stops) - 2)
+    blend = (scaled_positions - lower_indices)[..., None]
+    pixels = stops[lower_indices] * (1 - blend) + stops[lower_indices + 1] * blend
+    return Image.fromarray(np.rint(pixels).astype(np.uint8))
+
+
 def create_image_free_background(video_size: tuple[int, int], theme: dict) -> Image.Image:
+    if theme.get("background_type") in {"solid", "linear", "radial"}:
+        return create_palette_background(video_size, theme)
+
     width, height = video_size
     accent_color = tuple(int(channel) for channel in theme["accent"])
     accent = np.asarray(accent_color, dtype=np.float32)
@@ -447,9 +537,8 @@ def _make_text_layers(
 ):
     """
     Return [backing_panel, title_layer, caption_layer, point_layers...].
-    In split layouts, the background itself is the solid text panel. In
-    full-screen layouts, backing_panel adds a readable rounded panel over
-    the image/background.
+    Split-layout text remains transparent over the shared scene background.
+    Full-screen image layouts get a readable backing panel beneath their text.
     """
     width, height = video_size
     points = [str(p).strip() for p in (scene.get("points") or []) if p and str(p).strip()]
@@ -536,20 +625,25 @@ def _make_text_layers(
 
     layers = []
 
-    # Full-screen scenes get a substantial, padded backing panel. It is
-    # composited beneath the text and remains stationary during text entry.
+    # Text backing is reserved for full-bleed images where the background may
+    # otherwise make the text difficult to read.
     backing = Image.new("RGBA", video_size, (0, 0, 0, 0))
+    has_full_image_background = (
+        scene.get("layout") == "full_screen_overlay"
+        and bool(scene.get("image_filename"))
+    )
     if text_bounds is not None:
         panel_x, panel_y, panel_width, panel_height = text_bounds
-        panel_draw = ImageDraw.Draw(backing)
-        panel_draw.rounded_rectangle(
-            (panel_x, panel_y, panel_x + panel_width, panel_y + panel_height),
-            radius=max(8, int(min(width, height) * .018)),
-            fill=(*theme["panel"], 232),
-            outline=(*theme["accent"], 170),
-            width=max(2, int(min(width, height) * .002)),
-        )
-    elif not split:
+        if has_full_image_background:
+            panel_draw = ImageDraw.Draw(backing)
+            panel_draw.rounded_rectangle(
+                (panel_x, panel_y, panel_x + panel_width, panel_y + panel_height),
+                radius=max(8, int(min(width, height) * .018)),
+                fill=(*theme["panel"], 232),
+                outline=(*theme["accent"], 170),
+                width=max(2, int(min(width, height) * .002)),
+            )
+    elif not split and has_full_image_background:
         pad_x = int(width * .035)
         pad_y = int(height * .035)
         left = max(0, text_x-pad_x)
@@ -565,29 +659,6 @@ def _make_text_layers(
             fill=panel_fill,
             outline=(*theme["accent"], 150),
             width=max(2, int(min(width, height)*.002)),
-        )
-    elif scene["layout"] in CARD_LAYOUTS:
-        _, _, (panel_x, panel_y, panel_width, panel_height) = _image_panel_geometry(
-            scene["layout"], video_size
-        )
-        pad_x = int(panel_width * .035)
-        pad_y = int(panel_height * .04)
-        card_color = tuple(
-            int(channel * .9 + text_channel * .1)
-            for channel, text_channel in zip(theme["panel"], theme["text"])
-        )
-        panel_draw = ImageDraw.Draw(backing)
-        panel_draw.rounded_rectangle(
-            (
-                max(panel_x, text_x - pad_x),
-                max(panel_y, y - pad_y),
-                min(panel_x + panel_width, text_x + available_width + pad_x),
-                min(panel_y + panel_height, y + total_h + pad_y),
-            ),
-            radius=max(10, int(min(width, height) * .018)),
-            fill=(*card_color, 238),
-            outline=(*theme["accent"], 170),
-            width=max(2, int(min(width, height) * .002)),
         )
     layers.append(backing)
 
@@ -641,7 +712,7 @@ def create_scene_layers(
     scene: dict,
     video_size: tuple[int, int],
     video_style: str = "Modern",
-    palette: dict[str, str] | None = None,
+    palette: dict[str, Any] | None = None,
     header_font_family: str = "Arial",
     header_text_size: int = 62,
     content_font_family: str = "Arial",
@@ -657,32 +728,28 @@ def create_scene_layers(
         background = (
             create_image_free_background(video_size, theme)
             if not filename
-            else Image.new("RGB", video_size, theme["panel"])
+            else create_palette_background(video_size, theme)
         )
         if filename and image_bounds is not None:
             image_x, image_y, image_width, image_height = image_bounds
             image_crop = scene.get("image_crop")
+            image_fit = "cover" if layout == "full_screen_overlay" else "stretch"
             if image_crop is not None:
                 product_image = load_cropped_product_image(
                     filename,
                     (image_width, image_height),
                     image_crop,
+                    fit=image_fit,
+                    background=None,
                 ).convert("RGBA")
             else:
                 product_image = load_product_image(
                     filename,
                     (image_width, image_height),
-                    fit="cover" if layout == "full_screen_overlay" else "contain",
-                    background=theme["panel"],
+                    fit=image_fit,
+                    background=None,
                 ).convert("RGBA")
-            if layout == "full_screen_overlay":
-                overlay = Image.new(
-                    "RGBA",
-                    product_image.size,
-                    (*theme["panel"], int(theme["overlay"])),
-                )
-                product_image = Image.alpha_composite(product_image, overlay)
-            background.paste(product_image.convert("RGB"), (image_x, image_y))
+            background.paste(product_image, (image_x, image_y), product_image)
 
         text_layers = _make_text_layers(
             scene,
@@ -699,9 +766,7 @@ def create_scene_layers(
 
     if layout == "full_screen_overlay" or not filename:
         if filename:
-            background = load_product_image(filename, video_size).convert("RGBA")
-            overlay = Image.new("RGBA", video_size, (*theme["panel"], int(theme["overlay"])))
-            background = Image.alpha_composite(background, overlay).convert("RGB")
+            background = load_product_image(filename, video_size)
         else:
             background = create_image_free_background(video_size, theme)
         text_layers = _make_text_layers(
@@ -717,12 +782,12 @@ def create_scene_layers(
         return background, text_layers
 
     if layout in IMAGE_PANEL_LAYOUTS:
-        background = Image.new("RGB", video_size, theme["panel"])
+        background = create_palette_background(video_size, theme)
         image_size, image_position, _ = _image_panel_geometry(layout, video_size)
         product_image = load_product_image(
-            filename, image_size, fit="contain", background=theme["panel"]
+            filename, image_size, fit="contain", background=None
         )
-        background.paste(product_image, image_position)
+        background.paste(product_image, image_position, product_image)
         text_layers = _make_text_layers(
             scene,
             video_size,
@@ -742,7 +807,7 @@ def create_scene_image(
     scene: dict,
     video_size: tuple[int, int],
     video_style: str = "Modern",
-    palette: dict[str, str] | None = None,
+    palette: dict[str, Any] | None = None,
     header_font_family: str = "Arial",
     header_text_size: int = 62,
     content_font_family: str = "Arial",
@@ -852,7 +917,7 @@ def _transition_frame(previous: Image.Image, current: Image.Image, kind: str, pr
 
 def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str,
                       previous_frame: Image.Image | None = None,
-                      palette: dict[str, str] | None = None,
+                      palette: dict[str, Any] | None = None,
                       header_font_family: str = "Arial",
                       header_text_size: int = 62,
                       content_font_family: str = "Arial",
@@ -894,13 +959,13 @@ def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str
                     scene["image_filename"],
                     image_size,
                     fit="contain",
-                    background=theme["panel"],
+                    background=None,
                 ),
                 image_animation,
                 p,
             )
-            image_frame = Image.new("RGB", video_size, theme["panel"])
-            image_frame.paste(image_frame_rgb, image_position)
+            image_frame = create_palette_background(video_size, theme)
+            image_frame.paste(image_frame_rgb, image_position, image_frame_rgb)
         else:
             image_frame = animate_image_layer(background, image_animation, p)
         image_frame = image_frame.convert("RGBA")
@@ -929,13 +994,13 @@ def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str
                 scene["image_filename"],
                 image_size,
                 fit="contain",
-                background=theme["panel"],
+                background=None,
             ),
             image_animation,
             1.0,
         )
-        final_background = Image.new("RGB", video_size, theme["panel"])
-        final_background.paste(final_image_rgb, image_position)
+        final_background = create_palette_background(video_size, theme)
+        final_background.paste(final_image_rgb, image_position, final_image_rgb)
     else:
         final_background = animate_image_layer(background, image_animation, 1.0)
     final_background = final_background.convert("RGBA")
@@ -949,7 +1014,7 @@ def render_video(storyboard: dict, aspect_ratio: str = "16:9",
                  output_filename: str = "product_video.mp4", audio_path: str | None = None,
                  expected_duration: float | None = None, video_style: str = "Modern",
                  tone: str = "Professional",
-                 palette: dict[str, str] | None = None,
+                 palette: dict[str, Any] | None = None,
                  progress_callback: Callable[[float], None] | None = None,
                  header_font_family: str = "Arial",
                  header_text_size: int = 62,

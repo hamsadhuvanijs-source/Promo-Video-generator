@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 import uuid
 import time
 from threading import Lock
@@ -38,13 +39,13 @@ class RenameVideoRequest(BaseModel):
 class ApprovedVideoRequest(BaseModel):
     product: ProductInput
     storyboard: Storyboard
-    palette: dict[str, str]
+    palette: dict[str, Any]
 
 
 class EditHistoryVideoRequest(BaseModel):
     product: ProductInput
     storyboard: Storyboard
-    palette: dict[str, str]
+    palette: dict[str, Any]
 
 
 app = FastAPI(
@@ -288,7 +289,7 @@ async def _render_and_save_video(
     product: ProductInput,
     storyboard: dict,
     available_images: list[str],
-    palette: dict[str, str] | None = None,
+    palette: dict[str, Any] | None = None,
     generation_id: str | None = None,
 ):
     unique_id = uuid.uuid4().hex

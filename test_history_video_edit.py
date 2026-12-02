@@ -50,6 +50,15 @@ class HistoryVideoEditTests(unittest.IsolatedAsyncioTestCase):
                 "storyboard": self.storyboard.model_dump(),
             }
             rendered_result = {"history_id": "revised-id", "status": "success"}
+            palette = {
+                "background": "#111927",
+                "accent": "#4B91DC",
+                "text": "#FAFCFF",
+                "muted": "#DAE2EB",
+                "background_type": "linear",
+                "background_colors": ["#111927", "#4B91DC", "#FAFCFF"],
+                "background_angle": 45,
+            }
             with (
                 patch("main.OUTPUT_DIR", output_dir),
                 patch("main.get_history_entry", return_value=entry),
@@ -70,12 +79,7 @@ class HistoryVideoEditTests(unittest.IsolatedAsyncioTestCase):
                             "content_text_size": 32,
                         }),
                         storyboard=self.storyboard,
-                        palette={
-                            "background": "#111927",
-                            "accent": "#4B91DC",
-                            "text": "#FAFCFF",
-                            "muted": "#DAE2EB",
-                        },
+                        palette=palette,
                     ),
                     "request-id",
                 )
@@ -87,6 +91,7 @@ class HistoryVideoEditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(product.content_font_family, "Consolas")
         self.assertEqual(product.header_text_size, 74)
         self.assertEqual(product.content_text_size, 32)
+        self.assertEqual(render.await_args.kwargs["palette"], palette)
         self.assertEqual(result["history_id"], "revised-id")
         self.assertIn("original video is still in History", result["message"])
 

@@ -48,10 +48,21 @@ type SceneLayout =
   | "portrait_split_cards"
   | "portrait_image_text_rows";
 type FrameBounds = { x: number; y: number; width: number; height: number };
-type FrameCrop = { zoom: number; x: number; y: number };
+type FrameCrop = { x: number; y: number; width: number; height: number };
 type FrameElement = "image" | "text";
 type FrameGestureMode = "move" | "resize" | "crop";
-const DEFAULT_FRAME_CROP: FrameCrop = { zoom: 1, x: 0, y: 0 };
+type CropHandle = "move" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "nw";
+const DEFAULT_FRAME_CROP: FrameCrop = { x: 0, y: 0, width: 1, height: 1 };
+const CROP_HANDLES: { handle: CropHandle; label: string }[] = [
+  { handle: "nw", label: "top-left" },
+  { handle: "n", label: "top edge" },
+  { handle: "ne", label: "top-right" },
+  { handle: "e", label: "right edge" },
+  { handle: "se", label: "bottom-right" },
+  { handle: "s", label: "bottom edge" },
+  { handle: "sw", label: "bottom-left" },
+  { handle: "w", label: "left edge" },
+];
 const DEFAULT_FRAME_BOUNDS: Record<SceneLayout, { image: FrameBounds; text: FrameBounds }> = {
   full_screen_overlay: {
     image: { x: 0, y: 0, width: 1, height: 1 },
@@ -154,6 +165,33 @@ function isVideoResolution(value: string | undefined): value is VideoResolution 
 function getDefaultBounds(layout: SceneLayout, element: FrameElement): FrameBounds {
   return DEFAULT_FRAME_BOUNDS[layout][element];
 }
+function fitBoundsToImageAspect(
+  bounds: FrameBounds,
+  frameAspectRatio: AspectRatio,
+  imageAspectRatio: number,
+): FrameBounds {
+  if (
+    !Number.isFinite(imageAspectRatio) ||
+    imageAspectRatio <= 0 ||
+    bounds.width <= 0 ||
+    bounds.height <= 0
+  ) return bounds;
+  const frameAspect = PREVIEW_SIZE_BY_ASPECT_RATIO[frameAspectRatio].width /
+    PREVIEW_SIZE_BY_ASPECT_RATIO[frameAspectRatio].height;
+  let width = bounds.width;
+  let height = bounds.height;
+  if ((width / height) * frameAspect > imageAspectRatio) {
+    width = (height * imageAspectRatio) / frameAspect;
+  } else {
+    height = (width * frameAspect) / imageAspectRatio;
+  }
+  return {
+    x: bounds.x + (bounds.width - width) / 2,
+    y: bounds.y + (bounds.height - height) / 2,
+    width,
+    height,
+  };
+}
 function boundsStyle(bounds: FrameBounds): CSSProperties {
   return {
     left: `${bounds.x * 100}%`,
@@ -165,6 +203,71 @@ function boundsStyle(bounds: FrameBounds): CSSProperties {
   };
 }
 
+function adjustCrop(crop: FrameCrop, handle: CropHandle, deltaX: number, deltaY: number): FrameCrop {
+  const minimumSize = 0.05;
+  if (handle === "move") {
+    return {
+      ...crop,
+      x: Math.max(0, Math.min(1 - crop.width, crop.x + deltaX)),
+      y: Math.max(0, Math.min(1 - crop.height, crop.y + deltaY)),
+    };
+  }
+
+  const right = crop.x + crop.width;
+  const bottom = crop.y + crop.height;
+  const clamp = (value: number, minimum: number, maximum: number) =>
+    Math.max(minimum, Math.min(maximum, value));
+
+  switch (handle) {
+    case "nw":
+      return {
+        x: clamp(crop.x + deltaX, 0, right - minimumSize),
+        y: clamp(crop.y + deltaY, 0, bottom - minimumSize),
+        width: right - clamp(crop.x + deltaX, 0, right - minimumSize),
+        height: bottom - clamp(crop.y + deltaY, 0, bottom - minimumSize),
+      };
+    case "ne":
+      return {
+        x: crop.x,
+        y: clamp(crop.y + deltaY, 0, bottom - minimumSize),
+        width: clamp(right + deltaX, crop.x + minimumSize, 1) - crop.x,
+        height: bottom - clamp(crop.y + deltaY, 0, bottom - minimumSize),
+      };
+    case "se":
+      return {
+        x: crop.x,
+        y: crop.y,
+        width: clamp(right + deltaX, crop.x + minimumSize, 1) - crop.x,
+        height: clamp(bottom + deltaY, crop.y + minimumSize, 1) - crop.y,
+      };
+    case "sw":
+      return {
+        x: clamp(crop.x + deltaX, 0, right - minimumSize),
+        y: crop.y,
+        width: right - clamp(crop.x + deltaX, 0, right - minimumSize),
+        height: clamp(bottom + deltaY, crop.y + minimumSize, 1) - crop.y,
+      };
+    case "n":
+      return {
+        ...crop,
+        y: clamp(crop.y + deltaY, 0, bottom - minimumSize),
+        height: bottom - clamp(crop.y + deltaY, 0, bottom - minimumSize),
+      };
+    case "e":
+      return { ...crop, width: clamp(right + deltaX, crop.x + minimumSize, 1) - crop.x };
+    case "s":
+      return { ...crop, height: clamp(bottom + deltaY, crop.y + minimumSize, 1) - crop.y };
+    case "w":
+      return {
+        ...crop,
+        x: clamp(crop.x + deltaX, 0, right - minimumSize),
+        width: right - clamp(crop.x + deltaX, 0, right - minimumSize),
+      };
+    default:
+      return crop;
+  }
+}
+
 type FrameCanvasProps = {
   scene: Scene;
   imageUrl: string;
@@ -174,6 +277,8 @@ type FrameCanvasProps = {
   headerTextSize: number;
   contentFontFamily: FontFamily;
   contentTextSize: number;
+  referenceWidth?: number;
+  canvasWidth?: number;
   large?: boolean;
   interactive?: boolean;
   cropMode?: boolean;
@@ -183,10 +288,12 @@ type FrameCanvasProps = {
     event: ReactPointerEvent<HTMLElement>,
     element: FrameElement,
     mode: FrameGestureMode,
+    handle?: CropHandle,
   ) => void;
   onCanvasPointerMove?: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onCanvasPointerUp?: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onTextChange?: (field: "title" | "caption" | "points", value: string, pointIndex?: number) => void;
+  onImageAspectRatio?: (aspectRatio: number) => void;
 };
 
 function InlineFrameText({
@@ -212,13 +319,22 @@ function InlineFrameText({
 
   useEffect(() => {
     if (!editing || !editorRef.current) return;
-    editorRef.current.focus();
+    const editor = editorRef.current;
+    editor.focus();
     const range = document.createRange();
-    range.selectNodeContents(editorRef.current);
+    range.selectNodeContents(editor);
     range.collapse(false);
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(range);
+
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !editor.contains(event.target)) {
+        editor.blur();
+      }
+    };
+    document.addEventListener("pointerdown", handleOutsidePointerDown);
+    return () => document.removeEventListener("pointerdown", handleOutsidePointerDown);
   }, [editing]);
 
   return (
@@ -276,6 +392,8 @@ function FrameCanvas({
   headerTextSize,
   contentFontFamily,
   contentTextSize,
+  referenceWidth,
+  canvasWidth,
   large = false,
   interactive = false,
   cropMode = false,
@@ -285,6 +403,7 @@ function FrameCanvas({
   onCanvasPointerMove,
   onCanvasPointerUp,
   onTextChange,
+  onImageAspectRatio,
 }: FrameCanvasProps) {
   const previewSize = PREVIEW_SIZE_BY_ASPECT_RATIO[aspectRatio];
   const layout = scene.image_filename ? scene.layout : "full_screen_overlay";
@@ -292,22 +411,40 @@ function FrameCanvas({
   const imageBounds = scene.image_bounds || getDefaultBounds(layout, "image");
   const textBounds = scene.text_bounds || getDefaultBounds(layout, "text");
   const imageCrop = scene.image_crop || DEFAULT_FRAME_CROP;
-  const cropApplied = Boolean(scene.image_crop) || cropMode;
-  const isSplitLayout = layout !== "full_screen_overlay";
-  const isCardLayout = [
-    "square_split_cards",
-    "landscape_image_banner",
-    "landscape_split_cards",
-    "portrait_split_cards",
-  ].includes(layout);
+  const imageFit = layout === "full_screen_overlay" ? "cover" : "fill";
+  const displayedCrop = cropMode ? DEFAULT_FRAME_CROP : imageCrop;
+  const cropScale = cropMode
+    ? 1
+    : imageFit === "cover"
+      ? Math.max(1 / displayedCrop.width, 1 / displayedCrop.height)
+      : Math.min(1 / displayedCrop.width, 1 / displayedCrop.height);
+  const cropTranslateX = 100 * cropScale * (0.5 - displayedCrop.x - displayedCrop.width / 2);
+  const cropTranslateY = 100 * cropScale * (0.5 - displayedCrop.y - displayedCrop.height / 2);
+  const hasFullImageBackground = layout === "full_screen_overlay" && Boolean(imageUrl);
   const editorMaxWidth = aspectRatio === "9:16" ? 420 : aspectRatio === "1:1" ? 700 : 900;
-  const fontScale = large
-    ? previewSize.scale * (editorMaxWidth / previewSize.maxWidth)
-    : previewSize.scale;
+  const fontScale = previewSize.scale;
+  const titleFontSize = Math.max(9, headerTextSize * fontScale) / previewSize.maxWidth;
+  const contentFontSize = Math.max(8, contentTextSize * fontScale) / previewSize.maxWidth;
+  const canvasRelativeSize = (minimum: number, ratio: number) => {
+    if (large && referenceWidth && canvasWidth) {
+      const scale = canvasWidth / referenceWidth;
+      return `${Math.max(minimum, ratio * referenceWidth) * scale}px`;
+    }
+    const minSize = large && referenceWidth
+      ? `${(minimum / referenceWidth) * 100}cqw`
+      : `${minimum}px`;
+    return `max(${minSize}, ${ratio * 100}cqw)`;
+  };
+  const copyFontSize = canvasRelativeSize(16, 16 / previewSize.maxWidth);
+  const textPadding = ["square_split_cards", "landscape_image_banner", "landscape_split_cards", "portrait_split_cards"].includes(layout)
+    ? 8
+    : 12;
+  const scaledTextPadding = canvasRelativeSize(textPadding, textPadding / previewSize.maxWidth);
   const canvasStyle: CSSProperties = {
     aspectRatio: `${previewSize.width} / ${previewSize.height}`,
     maxWidth: large ? editorMaxWidth : previewSize.maxWidth,
-    backgroundColor: palette.background,
+    containerType: "inline-size",
+    backgroundColor: "transparent",
     color: palette.text,
     borderColor: palette.accent,
     ...(large ? { width: `min(86vw, ${editorMaxWidth}px)` } : {}),
@@ -321,7 +458,7 @@ function FrameCanvas({
         editable={interactive}
         style={{
         fontFamily: FONT_FAMILY_STACKS[headerFontFamily],
-        fontSize: `${Math.max(9, headerTextSize * fontScale)}px`,
+        fontSize: canvasRelativeSize(9, titleFontSize),
         fontWeight: 700,
       }}
         onSave={(value) => onTextChange?.("title", value)}
@@ -334,7 +471,7 @@ function FrameCanvas({
         multiline
         style={{
         fontFamily: FONT_FAMILY_STACKS[contentFontFamily],
-        fontSize: `${Math.max(8, contentTextSize * fontScale)}px`,
+        fontSize: canvasRelativeSize(8, contentFontSize),
         color: palette.muted,
         opacity: 1,
       }}
@@ -346,7 +483,7 @@ function FrameCanvas({
             key={pointIndex}
             style={{
               fontFamily: FONT_FAMILY_STACKS[contentFontFamily],
-              fontSize: `${Math.max(8, contentTextSize * fontScale)}px`,
+              fontSize: canvasRelativeSize(8, contentFontSize),
               color: palette.text,
               opacity: 1,
             }}
@@ -376,11 +513,16 @@ function FrameCanvas({
         onPointerUp={onCanvasPointerUp}
         onPointerCancel={onCanvasPointerUp}
       >
+        <div
+          className="scene-preview-background"
+          style={getPaletteBackgroundStyle(palette)}
+          aria-hidden="true"
+        />
         {imageUrl && (
           <div
             className={`manual-frame-element manual-frame-image${interactive && selectedElement === "image" ? " selected" : ""}${cropMode ? " crop-mode" : ""}`}
             style={{ ...boundsStyle(imageBounds), touchAction: interactive ? "none" : "auto" }}
-            onPointerDown={interactive ? (event) => onElementPointerDown?.(event, "image", cropMode ? "crop" : "move") : undefined}
+            onPointerDown={interactive && !cropMode ? (event) => onElementPointerDown?.(event, "image", "move") : undefined}
           >
             <Image
               src={imageUrl}
@@ -388,23 +530,52 @@ function FrameCanvas({
               width={640}
               height={360}
               unoptimized
+              onLoad={(event) => {
+                const { naturalWidth, naturalHeight } = event.currentTarget;
+                if (naturalWidth > 0 && naturalHeight > 0) {
+                  onImageAspectRatio?.(naturalWidth / naturalHeight);
+                }
+              }}
               style={{
                 width: "100%",
                 height: "100%",
-                objectFit: cropApplied || layout === "full_screen_overlay" ? "cover" : "contain",
-                objectPosition: `${50 + imageCrop.x * 50}% ${50 + imageCrop.y * 50}%`,
-                transform: `translate(${-imageCrop.x * (imageCrop.zoom - 1) * 50}%, ${-imageCrop.y * (imageCrop.zoom - 1) * 50}%) scale(${imageCrop.zoom})`,
+                objectFit: imageFit,
+                objectPosition: "50% 50%",
+                transform: `translate(${cropTranslateX}%, ${cropTranslateY}%) scale(${cropScale})`,
                 transformOrigin: "center",
               }}
             />
-            {interactive && !cropMode && (
-              <button
-                type="button"
-                className="frame-resize-handle"
-                aria-label="Resize image"
-                onPointerDown={(event) => onElementPointerDown?.(event, "image", "resize")}
-              />
+            {interactive && cropMode && (
+              <div
+                className="frame-crop-selection"
+                style={{
+                  left: `${imageCrop.x * 100}%`,
+                  top: `${imageCrop.y * 100}%`,
+                  width: `${imageCrop.width * 100}%`,
+                  height: `${imageCrop.height * 100}%`,
+                }}
+                onPointerDown={(event) => onElementPointerDown?.(event, "image", "crop", "move")}
+              >
+                {CROP_HANDLES.map(({ handle, label }) => (
+                  <button
+                    key={handle}
+                    type="button"
+                    className={`frame-crop-handle handle-${handle}`}
+                    aria-label={`Adjust crop ${label}`}
+                    onPointerDown={(event) => onElementPointerDown?.(event, "image", "crop", handle)}
+                  />
+                ))}
+              </div>
             )}
+            {interactive && !cropMode && selectedElement === "image" && CROP_HANDLES.map(({ handle, label }) => (
+              <button
+                key={handle}
+                type="button"
+                className={`frame-resize-handle handle-${handle}`}
+                aria-label={`Resize image from ${label}`}
+                onPointerDown={(event) => onElementPointerDown?.(event, "image", "resize", handle)}
+              />
+            ))}
           </div>
         )}
         {!imageUrl && <div className="scene-preview-empty">Designed text slide</div>}
@@ -413,27 +584,43 @@ function FrameCanvas({
           style={{
             ...boundsStyle(textBounds),
             boxSizing: "border-box",
-            display: "flex",
-            flexDirection: "column",
-            justifyContent: "center",
             transform: "none",
-            overflow: "hidden",
-            padding: "3%",
-            backgroundColor: isSplitLayout ? palette.background : `${palette.background}E0`,
-            border: isCardLayout ? `1px solid ${palette.accent}` : "1px solid transparent",
+            overflow: "visible",
+            border: "0",
+            padding: "0",
+            backgroundColor: hasFullImageBackground ? `${palette.background}E0` : "transparent",
             touchAction: interactive ? "none" : "auto",
           }}
           onPointerDown={interactive ? (event) => onElementPointerDown?.(event, "text", "move") : undefined}
         >
-          {textContents}
-          {interactive && (
+          <div
+            className="scene-preview-copy-content"
+            style={{
+              position: "absolute",
+              left: scaledTextPadding,
+              right: scaledTextPadding,
+              top: scaledTextPadding,
+              bottom: scaledTextPadding,
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "center",
+              overflow: "hidden",
+              minWidth: 0,
+              minHeight: 0,
+              fontSize: copyFontSize,
+            }}
+          >
+            {textContents}
+          </div>
+          {interactive && selectedElement === "text" && CROP_HANDLES.map(({ handle, label }) => (
             <button
+              key={handle}
               type="button"
-              className="frame-resize-handle"
-              aria-label="Resize text box"
-              onPointerDown={(event) => onElementPointerDown?.(event, "text", "resize")}
+              className={`frame-resize-handle handle-${handle}`}
+              aria-label={`Resize text box from ${label}`}
+              onPointerDown={(event) => onElementPointerDown?.(event, "text", "resize", handle)}
             />
-          )}
+          ))}
         </div>
       </div>
     );
@@ -441,14 +628,33 @@ function FrameCanvas({
 
   return (
     <div className={`scene-preview layout-${layout}`} style={canvasStyle}>
+      <div
+        className="scene-preview-background"
+        style={getPaletteBackgroundStyle(palette)}
+        aria-hidden="true"
+      />
       {imageUrl
-        ? <Image src={imageUrl} alt="" width={640} height={360} unoptimized />
+        ? <Image
+            src={imageUrl}
+            alt=""
+            width={640}
+            height={360}
+            unoptimized
+            onLoad={(event) => {
+              const { naturalWidth, naturalHeight } = event.currentTarget;
+              if (naturalWidth > 0 && naturalHeight > 0) {
+                onImageAspectRatio?.(naturalWidth / naturalHeight);
+              }
+            }}
+          />
         : <div className="scene-preview-empty">Designed text slide</div>}
       <div
         className="scene-preview-copy"
         style={{
-          backgroundColor: isSplitLayout ? palette.background : `${palette.background}E0`,
-          borderColor: isCardLayout ? palette.accent : "transparent",
+          backgroundColor: hasFullImageBackground ? `${palette.background}E0` : "transparent",
+          borderColor: "transparent",
+          fontSize: copyFontSize,
+          padding: scaledTextPadding,
         }}
       >
         {textContents}
@@ -532,6 +738,7 @@ type Scene = {
   narration: string;
   is_call_to_action?: boolean;
   image_bounds?: FrameBounds | null;
+  image_stretch?: boolean;
   text_bounds?: FrameBounds | null;
   image_crop?: FrameCrop | null;
 };
@@ -546,6 +753,7 @@ type FrameGesture = {
   canvasHeight: number;
   bounds: FrameBounds;
   crop: FrameCrop;
+  handle: CropHandle | null;
 };
 
 type Storyboard = {
@@ -559,22 +767,73 @@ type Palette = {
   accent: string;
   text: string;
   muted: string;
+  background_type?: "solid" | "linear" | "radial";
+  background_colors?: string[];
+  background_angle?: number;
 };
+
+function getGradientColors(palette: Palette): string[] {
+  const colors = palette.background_colors;
+  if (colors?.length === 2 || colors?.length === 3) return colors;
+  return [palette.background, palette.accent];
+}
+
+function normalizePalette(palette: Partial<Palette>): Palette {
+  const background = palette.background || "#111927";
+  const accent = palette.accent || "#4B91DC";
+  const colors = palette.background_colors?.filter((color) => /^#[0-9A-Fa-f]{6}$/.test(color));
+  const angle = palette.background_angle;
+  return {
+    background,
+    accent,
+    text: palette.text || "#FAFCFF",
+    muted: palette.muted || "#DAE2EB",
+    background_type:
+      palette.background_type === "linear" || palette.background_type === "radial"
+        ? palette.background_type
+        : "solid",
+    background_colors:
+      colors?.length === 2 || colors?.length === 3 ? colors : [background, accent],
+    background_angle:
+      angle !== undefined && Number.isInteger(angle) && angle >= 0 && angle <= 315 ? angle : 0,
+  };
+}
+
+function getPaletteBackgroundStyle(palette: Palette): CSSProperties {
+  const mode = palette.background_type || "solid";
+  const colors = getGradientColors(palette);
+  if (mode === "radial") {
+    return {
+      backgroundColor: palette.background,
+      backgroundImage: `radial-gradient(circle, ${colors.join(", ")})`,
+    };
+  }
+  if (mode === "linear") {
+    return {
+      backgroundColor: palette.background,
+      backgroundImage: `linear-gradient(${((palette.background_angle || 0) + 90) % 360}deg, ${colors.join(", ")})`,
+    };
+  }
+  return { backgroundColor: palette.background };
+}
 
 function getPaletteWarnings(palette: Palette): string[] {
   const warnings: string[] = [];
-  const titleContrast = contrastRatio(palette.text, palette.background);
-  const captionContrast = contrastRatio(palette.muted, palette.background);
-  const accentContrast = contrastRatio(palette.accent, palette.background);
+  const backgrounds = palette.background_type === "solid"
+    ? [palette.background]
+    : getGradientColors(palette);
+  const titleContrast = Math.min(...backgrounds.map((background) => contrastRatio(palette.text, background)));
+  const captionContrast = Math.min(...backgrounds.map((background) => contrastRatio(palette.muted, background)));
+  const accentContrast = Math.min(...backgrounds.map((background) => contrastRatio(palette.accent, background)));
 
   if (titleContrast < 3) {
-    warnings.push(`Title text contrast is ${titleContrast.toFixed(2)}:1; WCAG AA recommends at least 3:1 for large text.`);
+    warnings.push(`Title text contrast falls to ${titleContrast.toFixed(2)}:1 on the background; WCAG AA recommends at least 3:1 for large text.`);
   }
   if (captionContrast < 4.5) {
-    warnings.push(`Caption text contrast is ${captionContrast.toFixed(2)}:1; WCAG AA recommends at least 4.5:1 for normal text.`);
+    warnings.push(`Caption text contrast falls to ${captionContrast.toFixed(2)}:1 on the background; WCAG AA recommends at least 4.5:1 for normal text.`);
   }
   if (accentContrast < 3) {
-    warnings.push(`Accent/background contrast is ${accentContrast.toFixed(2)}:1; WCAG recommends at least 3:1 for meaningful non-text elements.`);
+    warnings.push(`Accent/background contrast falls to ${accentContrast.toFixed(2)}:1; WCAG recommends at least 3:1 for meaningful non-text elements.`);
   }
 
   const foregroundColors: { label: string; value: string }[] = [
@@ -656,15 +915,32 @@ export default function Home() {
   const [draftProduct, setDraftProduct] = useState<ProductInput | null>(null);
   const [storyboard, setStoryboard] = useState<Storyboard | null>(null);
   const [editingSceneIndex, setEditingSceneIndex] = useState<number | null>(null);
+  const [frameReferenceWidth, setFrameReferenceWidth] = useState<number | null>(null);
+  const [frameCanvasWidth, setFrameCanvasWidth] = useState<number | null>(null);
   const [selectedFrameElement, setSelectedFrameElement] = useState<FrameElement | null>(null);
   const [cropMode, setCropMode] = useState(false);
   const [frameGesture, setFrameGesture] = useState<FrameGesture | null>(null);
   const frameCanvasRef = useRef<HTMLDivElement>(null);
+  const imageAspectRatios = useRef<Record<string, number>>({});
+  useEffect(() => {
+    if (editingSceneIndex === null) return;
+    const canvas = frameCanvasRef.current;
+    if (!canvas) return;
+
+    const measureCanvas = () => setFrameCanvasWidth(canvas.clientWidth);
+    measureCanvas();
+    const observer = new ResizeObserver(measureCanvas);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [editingSceneIndex, frameReferenceWidth]);
   const [palette, setPalette] = useState<Palette>({
     background: "#111927",
     accent: "#4B91DC",
     text: "#FAFCFF",
     muted: "#DAE2EB",
+    background_type: "solid",
+    background_colors: ["#111927", "#4B91DC"],
+    background_angle: 0,
   });
   const [imagePreviewUrls, setImagePreviewUrls] = useState<Record<string, string>>({});
   const [manualNarration, setManualNarration] = useState<Record<number, boolean>>({});
@@ -715,7 +991,7 @@ export default function Home() {
         return response.json();
       })
       .then((result) => {
-        if (active && result.palette) setPalette(result.palette as Palette);
+        if (active && result.palette) setPalette(normalizePalette(result.palette as Partial<Palette>));
       })
       .catch((err) => {
         if (active) setError(err instanceof Error ? err.message : "Could not load the style palette.");
@@ -810,6 +1086,7 @@ export default function Home() {
     setFrameGesture(null);
     setManualNarration({});
     setImagePreviewUrls({});
+    imageAspectRatios.current = {};
   }
 
   function beginHistoryEdit(entry: HistoryEntry) {
@@ -840,9 +1117,10 @@ export default function Home() {
           : "16:9",
     );
     setVideoResolution(isVideoResolution(product.video_resolution) ? product.video_resolution : "1080p");
-    if (product.palette) setPalette(product.palette);
+    if (product.palette) setPalette(normalizePalette(product.palette));
     setManualNarration({});
     setImagePreviewUrls({});
+    imageAspectRatios.current = {};
     setPhase("review");
     setError("");
     setProgressStage("");
@@ -875,15 +1153,42 @@ export default function Home() {
     });
   }
 
-  function openFrameEditor(index: number) {
+  function getImageBoundsForLayout(layout: SceneLayout, imageFilename: string, crop?: FrameCrop | null) {
+    const bounds = getDefaultBounds(layout, "image");
+    const imageAspectRatio = imageAspectRatios.current[imageFilename];
+    if (layout === "full_screen_overlay" || !imageAspectRatio) return bounds;
+    const visibleCrop = crop || DEFAULT_FRAME_CROP;
+    const visibleAspectRatio = imageAspectRatio * (visibleCrop.width / visibleCrop.height);
+    return fitBoundsToImageAspect(bounds, aspectRatio, visibleAspectRatio);
+  }
+
+  function handleImageAspectRatio(sceneIndex: number, imageAspectRatio: number) {
+    const scene = storyboard?.scenes[sceneIndex];
+    if (!scene?.image_filename || !Number.isFinite(imageAspectRatio) || imageAspectRatio <= 0) return;
+    imageAspectRatios.current[scene.image_filename] = imageAspectRatio;
+    if (scene.layout === "full_screen_overlay" || scene.image_stretch) return;
+    const crop = scene.image_crop || DEFAULT_FRAME_CROP;
+    const visibleAspectRatio = imageAspectRatio * (crop.width / crop.height);
+    const bounds = scene.image_bounds || getDefaultBounds(scene.layout, "image");
+    const fittedBounds = fitBoundsToImageAspect(bounds, aspectRatio, visibleAspectRatio);
+    const unchanged = Math.abs(bounds.x - fittedBounds.x) < 0.0001 &&
+      Math.abs(bounds.y - fittedBounds.y) < 0.0001 &&
+      Math.abs(bounds.width - fittedBounds.width) < 0.0001 &&
+      Math.abs(bounds.height - fittedBounds.height) < 0.0001;
+    if (!unchanged) updateScene(sceneIndex, { image_bounds: fittedBounds });
+  }
+
+  function openFrameEditor(index: number, referenceWidth: number) {
     if (!storyboard) return;
     const scene = storyboard.scenes[index];
     updateScene(index, {
       image_bounds: scene.image_filename
-        ? scene.image_bounds || getDefaultBounds(scene.layout, "image")
+        ? scene.image_bounds || getImageBoundsForLayout(scene.layout, scene.image_filename, scene.image_crop)
         : null,
       text_bounds: scene.text_bounds || getDefaultBounds(scene.layout, "text"),
     });
+    setFrameCanvasWidth(null);
+    setFrameReferenceWidth(referenceWidth);
     setEditingSceneIndex(index);
     setSelectedFrameElement(null);
     setCropMode(false);
@@ -893,7 +1198,10 @@ export default function Home() {
     if (editingSceneIndex === null || !storyboard) return;
     const scene = storyboard.scenes[editingSceneIndex];
     updateScene(editingSceneIndex, {
-      image_bounds: scene.image_filename ? getDefaultBounds(scene.layout, "image") : null,
+      image_bounds: scene.image_filename
+        ? getImageBoundsForLayout(scene.layout, scene.image_filename)
+        : null,
+      image_stretch: false,
       text_bounds: getDefaultBounds(scene.layout, "text"),
       image_crop: null,
     });
@@ -906,6 +1214,7 @@ export default function Home() {
     sceneIndex: number,
     element: FrameElement,
     mode: FrameGestureMode,
+    handle?: CropHandle,
   ) {
     event.preventDefault();
     event.stopPropagation();
@@ -928,6 +1237,7 @@ export default function Home() {
       canvasHeight: rect.height,
       bounds,
       crop: scene.image_crop || DEFAULT_FRAME_CROP,
+      handle: handle || null,
     });
   }
 
@@ -936,31 +1246,43 @@ export default function Home() {
     const deltaX = (event.clientX - frameGesture.startX) / frameGesture.canvasWidth;
     const deltaY = (event.clientY - frameGesture.startY) / frameGesture.canvasHeight;
     if (frameGesture.mode === "crop") {
-      const sensitivity = Math.max(0.25, (frameGesture.crop.zoom - 1) / 2);
       updateScene(frameGesture.sceneIndex, {
-        image_crop: {
-          ...frameGesture.crop,
-          x: Math.max(-1, Math.min(1, frameGesture.crop.x - deltaX / (frameGesture.bounds.width * sensitivity))),
-          y: Math.max(-1, Math.min(1, frameGesture.crop.y - deltaY / (frameGesture.bounds.height * sensitivity))),
-        },
+        image_crop: adjustCrop(
+          frameGesture.crop,
+          frameGesture.handle || "move",
+          deltaX / frameGesture.bounds.width,
+          deltaY / frameGesture.bounds.height,
+        ),
       });
       return;
     }
     const minimumSize = 0.08;
     const start = frameGesture.bounds;
-    const bounds = frameGesture.mode === "move"
-      ? {
+    if (frameGesture.mode === "move") {
+      updateScene(frameGesture.sceneIndex, {
+        [frameGesture.element === "image" ? "image_bounds" : "text_bounds"]: {
           ...start,
           x: Math.max(0, Math.min(1 - start.width, start.x + deltaX)),
           y: Math.max(0, Math.min(1 - start.height, start.y + deltaY)),
-        }
-      : {
-          ...start,
-          width: Math.max(minimumSize, Math.min(1 - start.x, start.width + deltaX)),
-          height: Math.max(minimumSize, Math.min(1 - start.y, start.height + deltaY)),
-        };
+        },
+      });
+      return;
+    }
+    const handle = frameGesture.handle || "se";
+    let left = start.x;
+    let right = start.x + start.width;
+    let top = start.y;
+    let bottom = start.y + start.height;
+    const minimumWidth = Math.min(minimumSize, start.width);
+    const minimumHeight = Math.min(minimumSize, start.height);
+    if (handle.includes("w")) left = Math.max(0, Math.min(right - minimumWidth, left + deltaX));
+    if (handle.includes("e")) right = Math.max(left + minimumWidth, Math.min(1, right + deltaX));
+    if (handle.includes("n")) top = Math.max(0, Math.min(bottom - minimumHeight, top + deltaY));
+    if (handle.includes("s")) bottom = Math.max(top + minimumHeight, Math.min(1, bottom + deltaY));
+    const bounds = { x: left, y: top, width: right - left, height: bottom - top };
     updateScene(frameGesture.sceneIndex, {
       [frameGesture.element === "image" ? "image_bounds" : "text_bounds"]: bounds,
+      ...(frameGesture.element === "image" ? { image_stretch: true } : {}),
     });
   }
 
@@ -1003,8 +1325,9 @@ export default function Home() {
 
   function renderPaletteControls() {
     const paletteWarnings = getPaletteWarnings(palette);
-    const fields: { key: keyof Palette; label: string }[] = [
-      { key: "background", label: "Background" },
+    const backgroundType = palette.background_type || "solid";
+    const gradientColors = getGradientColors(palette);
+    const fields: { key: "accent" | "text" | "muted"; label: string }[] = [
       { key: "accent", label: "Accent" },
       { key: "text", label: "Title text" },
       { key: "muted", label: "Caption text" },
@@ -1012,11 +1335,109 @@ export default function Home() {
     return (
       <div className="palette-editor">
         <div className="palette-preview" aria-label="Current video palette">
+          <span title="Background" style={getPaletteBackgroundStyle(palette)} />
           {fields.map(({ key, label }) => (
             <span key={key} title={`${label}: ${palette[key]}`} style={{ backgroundColor: palette[key] }} />
           ))}
         </div>
         <div className="palette-controls">
+          <label>
+            <span>Background fill</span>
+            <select
+              aria-label="Background fill"
+              value={backgroundType}
+              onChange={(event) => {
+                const type = event.target.value as NonNullable<Palette["background_type"]>;
+                setPalette((current) => ({
+                  ...current,
+                  background_type: type,
+                  background_colors: getGradientColors(current),
+                }));
+              }}
+            >
+              <option value="solid">Solid color</option>
+              <option value="linear">Linear gradient</option>
+              <option value="radial">Radial gradient</option>
+            </select>
+          </label>
+          {backgroundType === "solid" ? (
+            <label>
+              <span>Background</span>
+              <input
+                type="color"
+                aria-label="Background color"
+                value={palette.background}
+                onChange={(event) => setPalette((current) => ({
+                  ...current,
+                  background: event.target.value,
+                  background_colors: [event.target.value, ...getGradientColors(current).slice(1)],
+                }))}
+              />
+            </label>
+          ) : (
+            <>
+              <label>
+                <span>Gradient colors</span>
+                <select
+                  aria-label="Gradient color count"
+                  value={gradientColors.length}
+                  onChange={(event) => setPalette((current) => {
+                    const colors = [...getGradientColors(current)];
+                    return {
+                      ...current,
+                      background_colors: event.target.value === "3"
+                        ? [colors[0], colors[1], colors[2] || current.text]
+                        : colors.slice(0, 2),
+                    };
+                  })}
+                >
+                  <option value="2">2 colors</option>
+                  <option value="3">3 colors</option>
+                </select>
+              </label>
+              {gradientColors.map((color, index) => (
+                <label key={`gradient-color-${index}`}>
+                  <span>Gradient color {index + 1}</span>
+                  <input
+                    type="color"
+                    aria-label={`Gradient color ${index + 1}`}
+                    value={color}
+                    onChange={(event) => setPalette((current) => {
+                      const colors = [...getGradientColors(current)];
+                      colors[index] = event.target.value;
+                      return {
+                        ...current,
+                        background: colors[0],
+                        background_colors: colors,
+                      };
+                    })}
+                  />
+                </label>
+              ))}
+              {backgroundType === "linear" && (
+                <label>
+                  <span>Direction</span>
+                  <select
+                    aria-label="Gradient direction"
+                    value={palette.background_angle || 0}
+                    onChange={(event) => setPalette((current) => ({
+                      ...current,
+                      background_angle: Number(event.target.value),
+                    }))}
+                  >
+                    <option value={0}>Left to right</option>
+                    <option value={45}>Top-left to bottom-right</option>
+                    <option value={90}>Top to bottom</option>
+                    <option value={135}>Top-right to bottom-left</option>
+                    <option value={180}>Right to left</option>
+                    <option value={225}>Bottom-right to top-left</option>
+                    <option value={270}>Bottom to top</option>
+                    <option value={315}>Bottom-left to top-right</option>
+                  </select>
+                </label>
+              )}
+            </>
+          )}
           {fields.map(({ key, label }) => (
             <label key={key}>
               <span>{label}</span>
@@ -1284,9 +1705,10 @@ export default function Home() {
           <div className="saved-input-long">
             <span>Video palette</span>
             <div className="saved-palette-swatches">
-              {Object.entries(input.palette).map(([name, color]) => (
-                <span key={name} title={`${name}: ${color}`} style={{ backgroundColor: color }} />
-              ))}
+              <span title="Background" style={getPaletteBackgroundStyle(normalizePalette(input.palette))} />
+              <span title={`Accent: ${input.palette.accent}`} style={{ backgroundColor: input.palette.accent }} />
+              <span title={`Title text: ${input.palette.text}`} style={{ backgroundColor: input.palette.text }} />
+              <span title={`Caption text: ${input.palette.muted}`} style={{ backgroundColor: input.palette.muted }} />
             </div>
           </div>
         )}
@@ -1557,7 +1979,14 @@ export default function Home() {
                       type="button"
                       className="scene-preview-trigger"
                       aria-label={`Open frame editor for scene ${index + 1}`}
-                      onClick={() => openFrameEditor(index)}
+                      onClick={(event) => {
+                        const previewWidth = event.currentTarget
+                          .querySelector<HTMLDivElement>(".scene-preview")?.clientWidth;
+                        openFrameEditor(
+                          index,
+                          previewWidth || PREVIEW_SIZE_BY_ASPECT_RATIO[aspectRatio].maxWidth,
+                        );
+                      }}
                     >
                       <FrameCanvas
                         scene={scene}
@@ -1568,6 +1997,11 @@ export default function Home() {
                         headerTextSize={previewHeaderSize}
                         contentFontFamily={previewContentFont}
                         contentTextSize={previewContentSize}
+                        onImageAspectRatio={(imageAspectRatio) => {
+                          if (scene.image_filename) {
+                            imageAspectRatios.current[scene.image_filename] = imageAspectRatio;
+                          }
+                        }}
                       />
                     </button>
 
@@ -1578,7 +2012,10 @@ export default function Home() {
                         const selectedImage = event.target.value || null;
                         updateScene(index, {
                           image_filename: selectedImage,
-                          image_bounds: selectedImage ? getDefaultBounds(scene.layout, "image") : null,
+                          image_bounds: selectedImage
+                            ? getImageBoundsForLayout(scene.layout, selectedImage)
+                            : null,
+                          image_stretch: false,
                           image_crop: null,
                         });
                       }}
@@ -1628,7 +2065,7 @@ export default function Home() {
                     <header className="frame-editor-heading">
                       <div>
                         <h2 id="frame-editor-title">Edit scene {editingSceneIndex + 1}</h2>
-                        <p>Drag or resize the image and text box. Double-click text to edit it, then click away to save. Crop image lets you zoom and reposition the crop.</p>
+                        <p>Select an image or text box to show its resize handles. Drag any edge or corner to adjust its size; cropping is a separate image-only tool. Double-click text to edit it, then click away to save.</p>
                       </div>
                       <button type="button" className="frame-editor-close" onClick={closeFrameEditor} aria-label="Close frame editor">×</button>
                     </header>
@@ -1643,7 +2080,10 @@ export default function Home() {
                             const selectedLayout = event.target.value as SceneLayout;
                             updateScene(editingSceneIndex, {
                               layout: selectedLayout,
-                              image_bounds: scene.image_filename ? getDefaultBounds(selectedLayout, "image") : null,
+                              image_bounds: scene.image_filename
+                                ? getImageBoundsForLayout(selectedLayout, scene.image_filename)
+                                : null,
+                              image_stretch: false,
                               text_bounds: getDefaultBounds(selectedLayout, "text"),
                               image_crop: null,
                             });
@@ -1682,30 +2122,16 @@ export default function Home() {
                           {cropMode ? "Finish crop" : "Crop image"}
                         </button>
                         {cropMode && (
-                          <label className="frame-crop-zoom">
-                            <span>Zoom: {Math.round((scene.image_crop?.zoom || 1) * 100)}%</span>
-                            <input
-                              type="range"
-                              min="1"
-                              max="4"
-                              step="0.05"
-                              value={scene.image_crop?.zoom || 1}
-                              onChange={(event) => {
-                                const crop = scene.image_crop || DEFAULT_FRAME_CROP;
-                                updateScene(editingSceneIndex, {
-                                  image_crop: { ...crop, zoom: Number(event.target.value) },
-                                });
-                              }}
-                            />
-                          </label>
+                          <span className="frame-crop-help">Drag the crop edges or corners.</span>
                         )}
-                        {scene.image_crop && !cropMode && (
+                        {scene.image_crop && (
                           <button
                             className="scene-sync-button"
                             type="button"
                             onClick={() => {
-                              updateScene(editingSceneIndex, { image_crop: null });
-                              setSelectedFrameElement(null);
+                              updateScene(editingSceneIndex, {
+                                image_crop: cropMode ? DEFAULT_FRAME_CROP : null,
+                              });
                             }}
                           >
                             Reset crop
@@ -1723,13 +2149,18 @@ export default function Home() {
                         headerTextSize={draftProduct.header_text_size || draftProduct.text_size || headerTextSize}
                         contentFontFamily={draftProduct.content_font_family || draftProduct.font_family || contentFontFamily}
                         contentTextSize={draftProduct.content_text_size || contentTextSize}
+                        referenceWidth={frameReferenceWidth || undefined}
+                        canvasWidth={frameCanvasWidth || undefined}
+                        onImageAspectRatio={(imageAspectRatio) => {
+                          handleImageAspectRatio(editingSceneIndex, imageAspectRatio);
+                        }}
                         large
                         interactive
                         cropMode={cropMode}
                         selectedElement={selectedFrameElement}
                         canvasRef={frameCanvasRef}
-                        onElementPointerDown={(event, element, mode) => (
-                          startFrameGesture(event, editingSceneIndex, element, mode)
+                        onElementPointerDown={(event, element, mode, handle) => (
+                          startFrameGesture(event, editingSceneIndex, element, mode, handle)
                         )}
                         onCanvasPointerMove={moveFrameGesture}
                         onCanvasPointerUp={endFrameGesture}
