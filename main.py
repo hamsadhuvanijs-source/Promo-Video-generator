@@ -17,7 +17,7 @@ from models.product import ProductInput
 from models.storyboard import Storyboard, Scene
 from services.asset_manager import IMAGE_DIR, save_uploaded_image, download_image, process_image
 from services.audio_generator import generate_voiceover, mix_audio_tracks
-from services.scene_generator import generate_scenes
+from services.scene_generator import generate_scenes, normalize_scene_durations
 from services.storyboard_validator import validate_storyboard
 from services.video_renderer import get_video_dimensions, render_video, create_scene_clip, create_scene_motion_overlay, resolve_palette, resolve_style
 from services.history_manager import get_history, get_history_entry, rename_history_entry, save_history_entry
@@ -413,12 +413,18 @@ async def _render_and_save_video(
 ):
     unique_id = uuid.uuid4().hex
     selected_duration = float(product.video_duration_seconds)
+
+    # Final timing safety net for every generation path (new, approved, or edited).
+    # Repair scene timings automatically before any strict consistency checks.
+    storyboard_model = Storyboard.model_validate(storyboard)
+    normalize_scene_durations(storyboard_model, selected_duration)
+    storyboard = storyboard_model.model_dump(mode="json")
+
     storyboard_duration = float(storyboard["total_duration_seconds"])
     scene_duration = sum(float(scene["duration_seconds"]) for scene in storyboard["scenes"])
     if abs(storyboard_duration - selected_duration) > .001 or abs(scene_duration - selected_duration) > .001:
         raise ValueError(
-            "Pre-render storyboard timing check failed. The selected duration "
-            "has not been changed."
+            "Automatic scene-duration balancing could not match the requested video duration."
         )
     palette = palette if palette is not None else resolve_palette(product.video_style, product.tone)
     resolve_style(product.video_style, product.tone, palette)
@@ -568,7 +574,9 @@ async def generate_approved_video(
         _set_generation_progress(generation_id, 2, "Checking approved storyboard")
         product = request.product
         available_images = collect_product_images(product)
-        storyboard = request.storyboard.model_dump()
+        # User-approved scene timings can differ slightly from the selected total.
+        # Rebalance them before validation so the user never has to fix the sum manually.
+        normalize_scene_durations(request.storyboard, product.video_duration_seconds)
         validate_storyboard(
             storyboard=request.storyboard,
             requested_duration=product.video_duration_seconds,
@@ -576,7 +584,7 @@ async def generate_approved_video(
             enforce_scene_pacing=True,
             expected_aspect_ratio=product.aspect_ratio,
         )
-        storyboard = request.storyboard.model_dump()
+        storyboard = request.storyboard.model_dump(mode="json")
         result = await _render_and_save_video(
             product,
             storyboard,
@@ -633,6 +641,8 @@ async def create_edited_history_video(
         # History already contains the resolved filenames; don't download source URLs again.
         product = product.model_copy(update={"image_urls": []})
         available_images = collect_product_images(product)
+        # Apply the same automatic timing correction to history edits.
+        normalize_scene_durations(request.storyboard, product.video_duration_seconds)
         validate_storyboard(
             storyboard=request.storyboard,
             requested_duration=product.video_duration_seconds,
@@ -642,7 +652,7 @@ async def create_edited_history_video(
         )
         result = await _render_and_save_video(
             product,
-            request.storyboard.model_dump(),
+            request.storyboard.model_dump(mode="json"),
             available_images,
             palette=request.palette,
             generation_id=generation_id,

@@ -248,16 +248,122 @@ def _parse_storyboard_response(response, aspect_ratio: str) -> Storyboard:
         raise ValueError(f"Generated storyboard has an invalid structure: {error}") from error
 
 
-def _normalize_scene_durations(storyboard: Storyboard, requested_duration: float):
-    scene_count = len(storyboard.scenes)
+def normalize_scene_durations(storyboard: Storyboard, requested_duration: float):
+    """Repair scene timings so they exactly match the requested video length.
+
+    Small and large Gemini timing discrepancies are corrected before storyboard
+    validation. Existing scene pacing is preserved as far as possible: the
+    missing/excess time is distributed evenly across scenes that have room,
+    without crossing the configured per-scene minimum or maximum.
+    """
+    scenes = list(storyboard.scenes or [])
+    scene_count = len(scenes)
     if not scene_count:
         raise ValueError("Storyboard contains no scenes.")
-    average_duration = requested_duration / scene_count
-    for scene in storyboard.scenes[:-1]:
-        scene.duration_seconds = round(average_duration, 3)
-    earlier_total = sum(float(scene.duration_seconds) for scene in storyboard.scenes[:-1])
-    storyboard.scenes[-1].duration_seconds = round(requested_duration - earlier_total, 3)
-    storyboard.total_duration_seconds = float(requested_duration)
+
+    try:
+        target_seconds = float(requested_duration)
+    except (TypeError, ValueError) as error:
+        raise ValueError("The requested video duration is invalid.") from error
+
+    if not math.isfinite(target_seconds) or target_seconds <= 0:
+        raise ValueError("The requested video duration must be a positive number.")
+
+    min_ms = int(round(float(MIN_SCENE_DURATION_SECONDS) * 1000))
+    max_ms = int(round(float(MAX_SCENE_DURATION_SECONDS) * 1000))
+    target_ms = int(round(target_seconds * 1000))
+
+    if min_ms <= 0 or max_ms < min_ms:
+        raise ValueError("The configured scene-duration limits are invalid.")
+
+    # The final CTA has a higher minimum reading/speaking time than an ordinary
+    # scene. Preserve that minimum when shortening a storyboard.
+    minimums_ms = [min_ms] * scene_count
+    for index, scene in enumerate(scenes):
+        if getattr(scene, "is_call_to_action", False):
+            cta_text = str(getattr(scene, "narration", "") or "").strip()
+            cta_word_count = len(re.findall(r"\b[\w]+(?:['’-][\w]+)*\b", cta_text))
+            cta_min_ms = int(round(max(4.0, cta_word_count / 2.0 + 0.5) * 1000))
+            # If the requested total is tight, cap the CTA floor at the greatest
+            # value that still leaves every other scene at its configured minimum.
+            feasible_cta_ms = max(min_ms, target_ms - min_ms * (scene_count - 1))
+            minimums_ms[index] = min(max_ms, cta_min_ms, feasible_cta_ms)
+
+    minimum_total_ms = sum(minimums_ms)
+    maximum_total_ms = scene_count * max_ms
+    if not minimum_total_ms <= target_ms <= maximum_total_ms:
+        raise ValueError(
+            f"The generated storyboard has {scene_count} scenes, which cannot "
+            f"fit the requested {target_ms / 1000:g}-second video while keeping "
+            f"each scene within its duration limits. The storyboard needs a "
+            "feasible scene count."
+        )
+
+    original_total = 0.0
+    durations_ms = []
+    default_ms = target_ms // scene_count
+
+    for index, scene in enumerate(scenes):
+        try:
+            seconds = float(scene.duration_seconds)
+        except (TypeError, ValueError):
+            seconds = default_ms / 1000.0
+
+        if not math.isfinite(seconds) or seconds <= 0:
+            seconds = default_ms / 1000.0
+
+        original_total += seconds
+        value_ms = int(round(seconds * 1000))
+        durations_ms.append(max(minimums_ms[index], min(max_ms, value_ms)))
+
+    # Add or remove milliseconds in equal shares. Scenes that reach a limit
+    # drop out of the next pass. A CTA scene cannot be shortened below its
+    # speaking/reading allowance.
+    difference_ms = target_ms - sum(durations_ms)
+    while difference_ms != 0:
+        adding_time = difference_ms > 0
+        eligible = [
+            index for index, value in enumerate(durations_ms)
+            if (value < max_ms if adding_time else value > minimums_ms[index])
+        ]
+        if not eligible:
+            raise ValueError(
+                "The generated scene durations cannot be adjusted to the "
+                "requested total without breaking the per-scene duration limits."
+            )
+
+        amount = abs(difference_ms)
+        base_share, remainder = divmod(amount, len(eligible))
+        if base_share == 0:
+            # The remaining difference is smaller than the number of eligible
+            # scenes, so one millisecond per scene is sufficient.
+            for index in eligible[:remainder]:
+                durations_ms[index] += 1 if adding_time else -1
+            difference_ms = target_ms - sum(durations_ms)
+            continue
+
+        for position, index in enumerate(eligible):
+            share = base_share + (1 if position < remainder else 0)
+            if adding_time:
+                applied = min(share, max_ms - durations_ms[index])
+                durations_ms[index] += applied
+            else:
+                applied = min(share, durations_ms[index] - minimums_ms[index])
+                durations_ms[index] -= applied
+
+        difference_ms = target_ms - sum(durations_ms)
+
+    for scene, duration_ms in zip(scenes, durations_ms):
+        scene.duration_seconds = duration_ms / 1000.0
+
+    storyboard.total_duration_seconds = target_ms / 1000.0
+    corrected_total = sum(durations_ms) / 1000.0
+    if abs(original_total - corrected_total) > 0.001:
+        print(
+            "Automatic scene-duration correction: "
+            f"{original_total:.3f}s -> {corrected_total:.3f}s "
+            f"(requested {target_ms / 1000:.3f}s)."
+        )
 
 
 def _balance_image_layouts(storyboard: Storyboard, aspect_ratio: str):
@@ -388,12 +494,15 @@ def generate_scenes(product, available_images: list[str]):
             f"the generated storyboard had {actual_count} scenes."
         )
 
+    # Normalize Gemini's scene timings BEFORE validation. Otherwise a valid
+    # storyboard with a small total-duration discrepancy (for example 116s
+    # instead of 120s) is rejected before the automatic repair can run.
+    normalize_scene_durations(storyboard, requested_duration)
     validate_storyboard(
         storyboard=storyboard,
         requested_duration=product.video_duration_seconds,
         available_images=available_images,
     )
-    _normalize_scene_durations(storyboard, requested_duration)
 
     if product.voiceover:
         repair_report = repair_overlong_narrations(
@@ -407,6 +516,7 @@ def generate_scenes(product, available_images: list[str]):
 
     # Apply the exact CTA AFTER narration repair so it cannot be overwritten by a rewrite.
     _enforce_final_cta(storyboard, product, available_images)
+    normalize_scene_durations(storyboard, requested_duration)
     _balance_image_layouts(storyboard, product.aspect_ratio)
     validate_storyboard(
         storyboard=storyboard,

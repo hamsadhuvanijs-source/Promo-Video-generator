@@ -53,8 +53,9 @@ FRAME_SIZES = {"16:9": (1280, 720), "9:16": (720, 1280), "1:1": (720, 720)}
 
 # Limits for a drawing.
 LARGE_RULES = {
-    # Eight distinct objects can pass: five visual shapes plus three labels.
-    "min_objects": 8, "max_objects": 60, "min_shapes": 5, "min_labels": 3,
+    # Eight distinct objects can pass: six visual shapes plus two component labels.
+    # Two labels are sufficient when they identify two real, scene-grounded parts.
+    "min_objects": 8, "max_objects": 60, "min_shapes": 6, "min_labels": 2,
     "min_components": 2, "label_chars": 44, "max_labels": 14,
 }
 FILLER_RULES = {
@@ -605,13 +606,22 @@ def _validate_plan_for_scene(
             "points or narration, not only from general product information."
         )
 
-    component_words = set().union(*(_content_words(c) for c in components))
-    linked = [t for t in texts if _content_words(t) & component_words]
+    # Labels must identify different named components, not merely repeat
+    # two labels that both refer to the same component.
+    labeled_components = {
+        index
+        for index, component in enumerate(components)
+        if any(
+            _content_words(label) & _content_words(component)
+            for label in texts
+        )
+    }
 
-    if len(linked) < rules["min_components"]:
+    if len(labeled_components) < rules["min_components"]:
         raise ValueError(
-            "Label the drawing with the names of its components so the "
-            "viewer can recognise what each part is."
+            "Add meaningful labels for at least "
+            f"{rules['min_components']} different real components from the "
+            "scene so the viewer can recognise the illustrated parts."
         )
 
     # --- it must actually move or build up ---------------------------------
@@ -919,7 +929,9 @@ STRICT RULES:
 - Charts, gauges and figures only with values given in the source.
 - Do not show the slide title or bullet text again; the slide already has it.
 - Use 8 to 60 distinct objects in total for a detailed drawing, including
-  at least 5 visual shapes and at least 3 meaningful component labels. Declare
+  at least 6 visual shapes and at least 2 meaningful component labels. Each
+  label must identify a different real component named in concept.components.
+  Add more labels only when they genuinely help explain the drawing. Declare
   everything that stays still once in static_elements; list only objects that
   move or change in the keyframes (at most 24 per keyframe).
 - Use 5 to 8 keyframes at times from 0.0 to 1.0. Every keyframe lists the SAME
@@ -1234,8 +1246,8 @@ def _generate_scene_plan(
     last_error = "No valid plan was returned."
 
     retry_object_guidance = (
-        "at least 8 distinct objects in total (at least 5 visual shapes "
-        "and 3 meaningful labels)"
+        "at least 8 distinct objects in total (at least 6 visual shapes "
+        "and 2 meaningful labels for two different real components)"
         if mode == "large"
         else "at least 5 distinct objects in total (at least 3 visual shapes "
         "and 1 meaningful label)"
@@ -1252,9 +1264,11 @@ RETRY {attempt} OF {attempts}. The previous drawing was rejected:
 
 Fix exactly that and keep everything else that was good. Reminders: write the
 concept first; draw THIS scene's own subject with recognisable parts; use
-{retry_object_guidance}; label components using only words from the product
-or scene text; put everything that stays still in static_elements; list only
-moving objects in the keyframes with the same ids in every keyframe; keep
+{retry_object_guidance}; use at least two distinct labels that identify two
+different real components from concept.components, using only words from the
+product or scene text; do not invent or force extra labels. Put everything
+that stays still in static_elements; list only moving objects in the keyframes
+with the same ids in every keyframe; keep
 every coordinate between 0 and 1 inside the drawing area; use colour roles,
 not hex values.
 """
