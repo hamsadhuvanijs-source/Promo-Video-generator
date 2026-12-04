@@ -6,6 +6,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from moviepy import AudioFileClip, VideoClip, concatenate_videoclips
 from proglog import ProgressBarLogger
+from services.animation_renderer import render_motion_graphics, resolve_motion_region
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 IMAGE_DIR = BASE_DIR / "assets" / "images"
@@ -721,16 +722,26 @@ def create_scene_layers(
     theme = resolve_style(video_style, palette=palette)
     layout = scene["layout"]
     filename = scene.get("image_filename")
+    motion_plan = scene.get("motion_graphics") or {}
+    if hasattr(motion_plan, "model_dump"):
+        motion_plan = motion_plan.model_dump(mode="json")
+    large_motion_graphics = (
+        isinstance(motion_plan, dict)
+        and motion_plan.get("enabled")
+        and motion_plan.get("placement", "filler") == "large"
+        and layout in IMAGE_PANEL_LAYOUTS
+    )
+    show_product_image = bool(filename) and not large_motion_graphics
     image_bounds = _pixel_bounds(scene.get("image_bounds"), video_size)
     text_bounds = _pixel_bounds(scene.get("text_bounds"), video_size)
 
     if image_bounds is not None or text_bounds is not None:
         background = (
             create_image_free_background(video_size, theme)
-            if not filename
+            if not show_product_image
             else create_palette_background(video_size, theme)
         )
-        if filename and image_bounds is not None:
+        if show_product_image and image_bounds is not None:
             image_x, image_y, image_width, image_height = image_bounds
             image_crop = scene.get("image_crop")
             image_fit = "cover" if layout == "full_screen_overlay" else "stretch"
@@ -773,7 +784,10 @@ def create_scene_layers(
             scene,
             video_size,
             theme,
-            split=False,
+            # A selected large animation reserves the opposite panel for text
+            # even when the product has no uploaded image. Without this, the
+            # full-width text would overlap the animation's declared safe area.
+            split=large_motion_graphics,
             header_font_family=header_font_family,
             header_text_size=header_text_size,
             content_font_family=content_font_family,
@@ -783,11 +797,12 @@ def create_scene_layers(
 
     if layout in IMAGE_PANEL_LAYOUTS:
         background = create_palette_background(video_size, theme)
-        image_size, image_position, _ = _image_panel_geometry(layout, video_size)
-        product_image = load_product_image(
-            filename, image_size, fit="contain", background=None
-        )
-        background.paste(product_image, image_position, product_image)
+        if show_product_image:
+            image_size, image_position, _ = _image_panel_geometry(layout, video_size)
+            product_image = load_product_image(
+                filename, image_size, fit="contain", background=None
+            )
+            background.paste(product_image, image_position, product_image)
         text_layers = _make_text_layers(
             scene,
             video_size,
@@ -915,21 +930,106 @@ def _transition_frame(previous: Image.Image, current: Image.Image, kind: str, pr
     return Image.blend(previous, current, p)
 
 
-def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str,
-                      previous_frame: Image.Image | None = None,
-                      palette: dict[str, Any] | None = None,
-                      header_font_family: str = "Arial",
-                      header_text_size: int = 62,
-                      content_font_family: str = "Arial",
-                      content_text_size: int = 28):
-    duration = float(scene["duration_seconds"])
-    legacy_animation = scene.get("animation", "none")
-    image_animation = scene.get("image_animation") or legacy_animation
-    text_animation = scene.get("text_animation", "fade")
-    has_custom_bounds = (
-        scene.get("image_bounds") is not None
-        or scene.get("text_bounds") is not None
+
+def scene_motion_obstacles(
+    scene: dict,
+    video_size: tuple[int, int],
+    text_layers: list,
+    show_product_image: bool,
+):
+    """Pixel boxes that motion graphics must never be drawn over.
+
+    These are the real text block and, when it is shown, the product image,
+    so a drawing is only ever placed in genuinely empty space - even after
+    the storyboard has been edited.
+    """
+    width, height = video_size
+    obstacles = []
+
+    for layer in text_layers:
+        box = layer.getchannel("A").getbbox()
+
+        if box:
+            obstacles.append(box)
+
+    if not show_product_image:
+        return obstacles
+
+    layout = scene.get("layout")
+    image_bounds = _pixel_bounds(scene.get("image_bounds"), video_size)
+
+    if image_bounds is not None:
+        left, top, box_width, box_height = image_bounds
+        obstacles.append((left, top, left + box_width, top + box_height))
+
+    elif layout in IMAGE_PANEL_LAYOUTS:
+        image_size, image_position, _ = _image_panel_geometry(layout, video_size)
+        obstacles.append((
+            image_position[0],
+            image_position[1],
+            image_position[0] + image_size[0],
+            image_position[1] + image_size[1],
+        ))
+
+    else:
+        # A full-frame photo: its subject is unknown, so keep clear of the
+        # middle of the frame where products are normally placed.
+        obstacles.append((
+            int(width * 0.22), int(height * 0.14),
+            int(width * 0.78), int(height * 0.86),
+        ))
+
+    return obstacles
+
+
+def scene_motion_region(
+    scene: dict,
+    motion_plan: dict,
+    video_size: tuple[int, int],
+    text_layers: list,
+    large_motion_graphics: bool,
+):
+    """Where this scene's drawing is shown (None = nowhere safe)."""
+    if not isinstance(motion_plan, dict) or not motion_plan.get("enabled"):
+        return None
+
+    show_product_image = bool(scene.get("image_filename")) and not large_motion_graphics
+
+    return resolve_motion_region(
+        motion_plan,
+        video_size,
+        scene_motion_obstacles(scene, video_size, text_layers, show_product_image),
     )
+
+
+def create_scene_motion_overlay(
+    scene: dict,
+    video_size: tuple[int, int],
+    video_style: str = "Modern",
+    palette: dict[str, Any] | None = None,
+    header_font_family: str = "Arial",
+    header_text_size: int = 62,
+    content_font_family: str = "Arial",
+    content_text_size: int = 28,
+) -> Image.Image:
+    """Render only the motion-graphics layer for the editor's matching preview.
+
+    The editor composes editable image/text controls itself. Returning a
+    transparent motion-only layer prevents duplicated text/images while using
+    the same Python vector renderer, animated image background, colour
+    adaptation, safe-area clipping, and scene-relative timestamp as export.
+    """
+    duration = float(scene["duration_seconds"])
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Scene duration must be positive and finite.")
+
+    motion_plan = scene.get("motion_graphics") or {}
+    if hasattr(motion_plan, "model_dump"):
+        motion_plan = motion_plan.model_dump(mode="json")
+    if not isinstance(motion_plan, dict) or not motion_plan.get("enabled"):
+        return Image.new("RGBA", video_size, (0, 0, 0, 0))
+
+    theme = resolve_style(video_style, palette=palette)
     background, text_layers = create_scene_layers(
         scene,
         video_size,
@@ -940,20 +1040,160 @@ def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str
         content_font_family,
         content_text_size,
     )
-    # First layer is the stationary backing panel; remaining layers animate.
-    backing_panel, animated_text_layers = text_layers[0], text_layers[1:]
+    backing_panel = text_layers[0]
+    image_animation = scene.get("image_animation") or scene.get("animation", "none")
+    has_custom_bounds = (
+        scene.get("image_bounds") is not None
+        or scene.get("text_bounds") is not None
+    )
+    large_motion_graphics = (
+        motion_plan.get("placement", "filler") == "large"
+        and scene.get("layout") in IMAGE_PANEL_LAYOUTS
+    )
+
+    preview_time = min(duration * 0.55, max(0.0, duration - 1 / 24))
+    progress = min(1.0, max(0.0, preview_time / max(duration, 0.001)))
+    motion_region = scene_motion_region(
+        scene, motion_plan, video_size, text_layers, large_motion_graphics
+    )
+
+    # Mirror create_scene_clip's background branch so adaptive colour selection
+    # samples the same image position/scale as the editor's matching video frame.
+    if has_custom_bounds:
+        scene_background = animate_image_layer(background, image_animation, progress)
+    elif (
+        scene.get("layout") in IMAGE_PANEL_LAYOUTS
+        and scene.get("image_filename")
+        and not large_motion_graphics
+    ):
+        image_size, image_position, _ = _image_panel_geometry(
+            scene["layout"], video_size
+        )
+        image_frame = animate_image_layer(
+            load_product_image(
+                scene["image_filename"],
+                image_size,
+                fit="contain",
+                background=None,
+            ),
+            image_animation,
+            progress,
+        )
+        scene_background = create_palette_background(video_size, theme)
+        scene_background.paste(image_frame, image_position, image_frame)
+    else:
+        scene_background = animate_image_layer(background, image_animation, progress)
+
+    composed_background = Image.alpha_composite(
+        scene_background.convert("RGBA"),
+        backing_panel,
+    )
+    return render_motion_graphics(
+        motion_plan,
+        video_size,
+        preview_time,
+        background=composed_background,
+        palette_accent=theme["accent"],
+        scene_duration=duration,
+        region=motion_region,
+        font_getter=lambda size, bold=False: get_font(
+            size, bold, content_font_family
+        ),
+    )
+
+
+def create_scene_clip(
+    scene: dict,
+    video_size: tuple[int, int],
+    video_style: str,
+    previous_frame: Image.Image | None = None,
+    palette: dict[str, Any] | None = None,
+    header_font_family: str = "Arial",
+    header_text_size: int = 62,
+    content_font_family: str = "Arial",
+    content_text_size: int = 28,
+):
+    duration = float(scene["duration_seconds"])
+
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Scene duration must be positive and finite.")
+
+    # Resolve the selected theme once. Its accent is passed to the
+    # motion-graphics renderer so it can choose suitable graphic colours.
+    theme = resolve_style(video_style, palette=palette)
+    palette_accent = theme["accent"]
+
+    legacy_animation = scene.get("animation", "none")
+    image_animation = scene.get("image_animation") or legacy_animation
+    text_animation = scene.get("text_animation", "fade")
+
+    motion_plan = scene.get("motion_graphics") or {}
+    if hasattr(motion_plan, "model_dump"):
+        motion_plan = motion_plan.model_dump(mode="json")
+    large_motion_graphics = (
+        isinstance(motion_plan, dict)
+        and motion_plan.get("enabled")
+        and motion_plan.get("placement", "filler") == "large"
+        and scene.get("layout") in IMAGE_PANEL_LAYOUTS
+    )
+
+    has_custom_bounds = (
+        scene.get("image_bounds") is not None
+        or scene.get("text_bounds") is not None
+    )
+
+    background, text_layers = create_scene_layers(
+        scene,
+        video_size,
+        video_style,
+        palette,
+        header_font_family,
+        header_text_size,
+        content_font_family,
+        content_text_size,
+    )
+
+    # First layer is the stationary backing panel.
+    # Remaining layers are animated text layers.
+    backing_panel = text_layers[0]
+    animated_text_layers = text_layers[1:]
+
+    # Where the drawing may really be shown on this slide, worked out once.
+    motion_region = scene_motion_region(
+        scene, motion_plan, video_size, text_layers, large_motion_graphics
+    )
+
+    def motion_font(size, bold=False):
+        return get_font(size, bold, content_font_family)
+
     transition_kind = scene.get("transition", "crossfade")
-    transition_duration = min(.38, max(.22, duration*.08))
-    text_entrance_duration = min(.90, max(.65, duration*.18))
-    stagger = min(.20, text_entrance_duration*.25)
+    transition_duration = min(0.38, max(0.22, duration * 0.08))
+    text_entrance_duration = min(0.90, max(0.65, duration * 0.18))
+    stagger = min(0.20, text_entrance_duration * 0.25)
 
     def make_frame(t):
-        p = min(1.0, max(0.0, t/max(duration, .001)))
+        p = min(1.0, max(0.0, t / max(duration, 0.001)))
+
+        # ---------------------------------------------------------
+        # 1. Prepare the animated background/product image
+        # ---------------------------------------------------------
         if has_custom_bounds:
-            image_frame = animate_image_layer(background, image_animation, p)
-        elif scene["layout"] in IMAGE_PANEL_LAYOUTS and scene.get("image_filename"):
-            theme = resolve_style(video_style, palette=palette)
-            image_size, image_position, _ = _image_panel_geometry(scene["layout"], video_size)
+            image_frame = animate_image_layer(
+                background,
+                image_animation,
+                p,
+            )
+
+        elif (
+            scene["layout"] in IMAGE_PANEL_LAYOUTS
+            and scene.get("image_filename")
+            and not large_motion_graphics
+        ):
+            image_size, image_position, _ = _image_panel_geometry(
+                scene["layout"],
+                video_size,
+            )
+
             image_frame_rgb = animate_image_layer(
                 load_product_image(
                     scene["image_filename"],
@@ -964,31 +1204,131 @@ def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str
                 image_animation,
                 p,
             )
-            image_frame = create_palette_background(video_size, theme)
-            image_frame.paste(image_frame_rgb, image_position, image_frame_rgb)
+
+            image_frame = create_palette_background(
+                video_size,
+                theme,
+            )
+
+            image_frame.paste(
+                image_frame_rgb,
+                image_position,
+                image_frame_rgb,
+            )
+
         else:
-            image_frame = animate_image_layer(background, image_animation, p)
+            image_frame = animate_image_layer(
+                background,
+                image_animation,
+                p,
+            )
+
         image_frame = image_frame.convert("RGBA")
-        composed = Image.alpha_composite(image_frame, backing_panel)
+
+        # ---------------------------------------------------------
+        # 2. Composite the background and backing panel
+        # ---------------------------------------------------------
+        composed = Image.alpha_composite(
+            image_frame,
+            backing_panel,
+        )
+
+        # ---------------------------------------------------------
+        # 3. Render context-aware motion graphics
+        #
+        # Pass the actual background so the renderer can select
+        # colours with sufficient contrast.
+        # ---------------------------------------------------------
+        motion_layer = render_motion_graphics(
+            scene.get("motion_graphics"),
+            video_size,
+            float(t),
+            background=composed,
+            palette_accent=palette_accent,
+            scene_duration=duration,
+            region=motion_region,
+            font_getter=motion_font,
+        )
+
+        composed = Image.alpha_composite(
+            composed,
+            motion_layer,
+        )
+
+        # ---------------------------------------------------------
+        # 4. Animate and composite text above the motion graphics
+        # ---------------------------------------------------------
         for layer_index, layer in enumerate(animated_text_layers):
-            delay = layer_index*stagger
-            local_progress = (t-delay)/max(.001, text_entrance_duration)
-            text_frame = animate_text_layer(layer, text_animation, local_progress)
-            composed = Image.alpha_composite(composed, text_frame)
+            delay = layer_index * stagger
+
+            local_progress = (
+                t - delay
+            ) / max(0.001, text_entrance_duration)
+
+            text_frame = animate_text_layer(
+                layer,
+                text_animation,
+                local_progress,
+            )
+
+            composed = Image.alpha_composite(
+                composed,
+                text_frame,
+            )
+
         composed = composed.convert("RGB")
+
+        # ---------------------------------------------------------
+        # 5. Apply the scene transition
+        # ---------------------------------------------------------
         if t < transition_duration:
-            transition_progress = min(1.0, max(0.0, t/transition_duration))
+            transition_progress = min(
+                1.0,
+                max(0.0, t / transition_duration),
+            )
+
             if previous_frame is not None:
-                composed = _transition_frame(previous_frame, composed, transition_kind, transition_progress)
+                composed = _transition_frame(
+                    previous_frame,
+                    composed,
+                    transition_kind,
+                    transition_progress,
+                )
             else:
-                composed = Image.blend(Image.new("RGB", video_size, (0, 0, 0)), composed, transition_progress)
+                black_frame = Image.new(
+                    "RGB",
+                    video_size,
+                    (0, 0, 0),
+                )
+
+                composed = Image.blend(
+                    black_frame,
+                    composed,
+                    transition_progress,
+                )
+
         return np.asarray(composed)
 
+    # =============================================================
+    # Prepare the final scene frame for the next scene's transition
+    # =============================================================
     if has_custom_bounds:
-        final_background = animate_image_layer(background, image_animation, 1.0)
-    elif scene["layout"] in IMAGE_PANEL_LAYOUTS and scene.get("image_filename"):
-        theme = resolve_style(video_style, palette=palette)
-        image_size, image_position, _ = _image_panel_geometry(scene["layout"], video_size)
+        final_background = animate_image_layer(
+            background,
+            image_animation,
+            1.0,
+        )
+
+    elif (
+        scene["layout"] in IMAGE_PANEL_LAYOUTS
+        and scene.get("image_filename")
+        and not large_motion_graphics
+    ):
+        image_size, image_position, _ = _image_panel_geometry(
+            scene["layout"],
+            video_size,
+        )
+
         final_image_rgb = animate_image_layer(
             load_product_image(
                 scene["image_filename"],
@@ -999,15 +1339,64 @@ def create_scene_clip(scene: dict, video_size: tuple[int, int], video_style: str
             image_animation,
             1.0,
         )
-        final_background = create_palette_background(video_size, theme)
-        final_background.paste(final_image_rgb, image_position, final_image_rgb)
+
+        final_background = create_palette_background(
+            video_size,
+            theme,
+        )
+
+        final_background.paste(
+            final_image_rgb,
+            image_position,
+            final_image_rgb,
+        )
+
     else:
-        final_background = animate_image_layer(background, image_animation, 1.0)
+        final_background = animate_image_layer(
+            background,
+            image_animation,
+            1.0,
+        )
+
     final_background = final_background.convert("RGBA")
-    final_frame = Image.alpha_composite(final_background, backing_panel)
+
+    final_frame = Image.alpha_composite(
+        final_background,
+        backing_panel,
+    )
+
+    # Render the final motion-graphics frame using the same actual
+    # background and palette accent as the animated video frames.
+    final_motion_layer = render_motion_graphics(
+        scene.get("motion_graphics"),
+        video_size,
+        duration,
+        background=final_frame,
+        palette_accent=palette_accent,
+        scene_duration=duration,
+        region=motion_region,
+        font_getter=motion_font,
+    )
+
+    final_frame = Image.alpha_composite(
+        final_frame,
+        final_motion_layer,
+    )
+
+    # Add text above the motion graphics.
     for layer in animated_text_layers:
-        final_frame = Image.alpha_composite(final_frame, layer)
-    return VideoClip(frame_function=make_frame, duration=duration), final_frame.convert("RGB")
+        final_frame = Image.alpha_composite(
+            final_frame,
+            layer,
+        )
+
+    return (
+        VideoClip(
+            frame_function=make_frame,
+            duration=duration,
+        ),
+        final_frame.convert("RGB"),
+    )
 
 
 def render_video(storyboard: dict, aspect_ratio: str = "16:9",

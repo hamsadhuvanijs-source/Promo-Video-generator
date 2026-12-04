@@ -258,3 +258,27 @@ input[type="file"] {
     transform: rotate(360deg);
   }
 }
+
+
+/* Dedicated animation accent selector */
+.animation-color-control {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.animation-color-control select {
+  flex: 1;
+  min-width: 0;
+}
+
+.animation-color-control input[type="color"] {
+  width: 48px;
+  min-width: 48px;
+  height: 42px;
+  padding: 4px;
+  border: 1px solid var(--border, #d5d9e0);
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+}

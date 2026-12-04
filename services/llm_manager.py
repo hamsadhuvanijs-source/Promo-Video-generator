@@ -32,7 +32,7 @@ MODEL_NAME = os.getenv(
 )
 
 
-def generate_content(prompt: str, response_mime_type=None):
+def generate_content(prompt, response_mime_type=None):
     """
     Send a prompt to Gemini.
 

@@ -2,23 +2,24 @@ from pathlib import Path
 from typing import Any
 import uuid
 import time
+import io
 from threading import Lock
 
 from fastapi import FastAPI, UploadFile, File, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 from moviepy import AudioFileClip
 
 from models.product import ProductInput
-from models.storyboard import Storyboard
+from models.storyboard import Storyboard, Scene
 from services.asset_manager import IMAGE_DIR, save_uploaded_image, download_image, process_image
 from services.audio_generator import generate_voiceover, mix_audio_tracks
 from services.scene_generator import generate_scenes
 from services.storyboard_validator import validate_storyboard
-from services.video_renderer import get_video_dimensions, render_video, resolve_palette, resolve_style
+from services.video_renderer import get_video_dimensions, render_video, create_scene_clip, create_scene_motion_overlay, resolve_palette, resolve_style
 from services.history_manager import get_history, get_history_entry, rename_history_entry, save_history_entry
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -48,6 +49,18 @@ class EditHistoryVideoRequest(BaseModel):
     palette: dict[str, Any]
 
 
+class ScenePreviewRequest(BaseModel):
+    scene: Scene
+    aspect_ratio: str = "16:9"
+    video_resolution: str = "720p"
+    video_style: str = "Modern"
+    palette: dict[str, Any] | None = None
+    header_font_family: str = "Arial"
+    header_text_size: int = Field(default=62, ge=32, le=96)
+    content_font_family: str = "Arial"
+    content_text_size: int = Field(default=28, ge=16, le=64)
+
+
 app = FastAPI(
     title="Product Video Generator",
     description="Generate promotional product videos from product information",
@@ -55,7 +68,7 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -147,17 +160,33 @@ def prepare_product_image(filename: str, aspect_ratio: str = "16:9", fit_mode: s
 
 
 def collect_product_images(product: ProductInput) -> list[str]:
-    """Resolve remote image URLs, merge uploaded filenames and preserve order."""
-    available_images = list(product.image_files)
-    for filename in available_images:
-        if not filename or Path(filename).name != filename:
-            raise ValueError("Invalid uploaded image filename.")
-    for image_url in product.image_urls:
+    """Resolve image URLs and validate every local image before generation."""
+    from PIL import Image
+
+    available_images = list(product.image_files or [])
+    for image_url in product.image_urls or []:
         result = download_image(str(image_url))
-        available_images.append(result["filename"])
+        filename = result.get("filename") if isinstance(result, dict) else None
+        if not filename:
+            raise ValueError("The downloaded product image has no valid filename.")
+        available_images.append(filename)
+
+    # Preserve upload order while avoiding repeated references to the same file.
     available_images = list(dict.fromkeys(available_images))
-    if not available_images:
-        raise ValueError("At least one product image is required.")
+    for filename in available_images:
+        if not isinstance(filename, str) or not filename or Path(filename).name != filename:
+            raise ValueError("Invalid uploaded image filename.")
+        if Path(filename).suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+            raise ValueError(f"Unsupported product image format: {filename}")
+        image_path = (IMAGE_DIR / filename).resolve()
+        if image_path.parent != IMAGE_DIR.resolve() or not image_path.is_file():
+            raise ValueError(f"Product image was not found: {filename}")
+        try:
+            with Image.open(image_path) as check:
+                check.verify()
+        except Exception as error:
+            raise ValueError(f"Product image is unreadable or corrupted: {filename}") from error
+
     return available_images
 
 
@@ -231,6 +260,96 @@ def get_style_palette(style: str = "Modern", tone: str = "Professional"):
         return {"status": "success", "palette": resolve_palette(style, tone)}
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.post("/preview-motion-graphics")
+def preview_motion_graphics(request: ScenePreviewRequest):
+    """Return the transparent motion-graphics layer used by the scene editor."""
+    try:
+        scene = request.scene.model_dump(mode="json")
+        filename = scene.get("image_filename")
+        if filename:
+            if Path(filename).name != filename:
+                raise ValueError("Invalid image filename in scene preview.")
+            image_path = (IMAGE_DIR / filename).resolve()
+            if image_path.parent != IMAGE_DIR.resolve() or not image_path.is_file():
+                raise ValueError("Scene preview image was not found.")
+            from PIL import Image
+            with Image.open(image_path) as check:
+                check.verify()
+
+        video_size = get_video_dimensions(request.aspect_ratio, request.video_resolution)
+        overlay = create_scene_motion_overlay(
+            scene=scene,
+            video_size=video_size,
+            video_style=request.video_style,
+            palette=request.palette,
+            header_font_family=request.header_font_family,
+            header_text_size=request.header_text_size,
+            content_font_family=request.content_font_family,
+            content_text_size=request.content_text_size,
+        )
+        buffer = io.BytesIO()
+        overlay.save(buffer, format="PNG", optimize=True)
+        return Response(
+            content=buffer.getvalue(),
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    except Exception as error:
+        print("Motion-graphics preview error:", error)
+        raise HTTPException(status_code=500, detail="Could not render the motion-graphics preview.")
+
+
+@app.post("/preview-scene")
+def preview_scene(request: ScenePreviewRequest):
+    """Return a still frame rendered by the exact scene renderer used for export."""
+    clip = None
+    try:
+        scene = request.scene.model_dump(mode="json")
+        filename = scene.get("image_filename")
+        if filename:
+            if Path(filename).name != filename:
+                raise ValueError("Invalid image filename in scene preview.")
+            image_path = (IMAGE_DIR / filename).resolve()
+            if image_path.parent != IMAGE_DIR.resolve() or not image_path.is_file():
+                raise ValueError("Scene preview image was not found.")
+            # Verify the source image before handing it to the renderer.
+            from PIL import Image
+            with Image.open(image_path) as check:
+                check.verify()
+
+        video_size = get_video_dimensions(request.aspect_ratio, request.video_resolution)
+        clip, _ = create_scene_clip(
+            scene=scene,
+            video_size=video_size,
+            video_style=request.video_style,
+            palette=request.palette,
+            header_font_family=request.header_font_family,
+            header_text_size=request.header_text_size,
+            content_font_family=request.content_font_family,
+            content_text_size=request.content_text_size,
+        )
+        # Mid-scene exposes the actual AI-authored motion-graphics composition,
+        # while using the same frame function and geometry as the final MP4.
+        preview_time = min(float(scene["duration_seconds"]) * 0.55,
+                           max(0.0, float(scene["duration_seconds"]) - 1 / 24))
+        frame = clip.get_frame(preview_time)
+        from PIL import Image
+        image = Image.fromarray(frame.astype("uint8"), mode="RGB")
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", optimize=True)
+        return Response(content=buffer.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    except Exception as error:
+        print("Scene preview error:", error)
+        raise HTTPException(status_code=500, detail="Could not render this scene preview.")
+    finally:
+        if clip is not None:
+            clip.close()
 
 
 @app.post("/generate-storyboard")
@@ -518,6 +637,8 @@ async def create_edited_history_video(
             storyboard=request.storyboard,
             requested_duration=product.video_duration_seconds,
             available_images=available_images,
+            enforce_scene_pacing=True,
+            expected_aspect_ratio=product.aspect_ratio,
         )
         result = await _render_and_save_video(
             product,
@@ -599,12 +720,15 @@ def custom_openapi():
         ("Body_upload_images_upload_images_post", "files"),
         ("Body_upload_background_audio_upload_audio_post", "file"),
     ):
-        if upload_name in schemas:
-            file_schema = schemas[upload_name]["properties"][field_name]
+        form_schema = schemas.get(upload_name)
+        properties = form_schema.get("properties", {}) if isinstance(form_schema, dict) else {}
+        file_schema = properties.get(field_name) if isinstance(properties, dict) else None
+        if isinstance(file_schema, dict):
             if field_name == "files":
-                file_schema = file_schema["items"]
-            file_schema.pop("contentMediaType", None)
-            file_schema["format"] = "binary"
+                file_schema = file_schema.get("items")
+            if isinstance(file_schema, dict):
+                file_schema.pop("contentMediaType", None)
+                file_schema["format"] = "binary"
     app.openapi_schema = schema
     return app.openapi_schema
 

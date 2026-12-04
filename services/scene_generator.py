@@ -1,9 +1,8 @@
 import json
 import math
 import re
-from typing import get_args
-
-from models.storyboard import Layout, SUPPORTED_LAYOUTS_BY_ASPECT_RATIO, Storyboard
+from models.storyboard import SUPPORTED_LAYOUTS_BY_ASPECT_RATIO, Storyboard
+from services.animation_generator import generate_animation_plans
 from services.llm_manager import generate_content
 from services.storyboard_validator import (
     MAX_SCENE_DURATION_SECONDS,
@@ -15,9 +14,6 @@ from services.content_validator import (
     validate_storyboard_content,
     repair_overlong_narrations,
 )
-
-ALL_LAYOUTS = set(get_args(Layout))
-
 
 def build_storyboard_prompt(product, available_images: list[str], target_scene_count: int | None = None):
     product_data = product.model_dump(mode="json")
@@ -88,9 +84,10 @@ REQUIREMENTS:
    Vary compatible layouts throughout the storyboard. Avoid repeating a layout on consecutive
    image scenes and do not use one layout for more than 40% of image scenes when alternatives exist.
    Never use a portrait stack in landscape video or a narrow side-by-side layout in portrait video.
-5. Use only supplied image filenames. Reuse an appropriate supplied image when there are fewer images
-   than scenes. If no suitable image can be reused for a scene, set image_filename to null; this creates
-   a designed image-free slide. Do not fail merely because there are fewer images than scenes.
+5. IMAGES ARE OPTIONAL. Use an image only when it materially improves that scene. Some scenes should
+   intentionally be image-free and use a designed background, text and visual explanation instead.
+   Never reuse an image merely to fill a scene. Use only supplied filenames or null.
+   If no images were supplied, set image_filename to null for every scene.
 6. Do not invent specifications, certifications, prices, performance claims, or product features.
 7. Keep narration concise and natural, around 2 spoken words per second or fewer.
 8. The FINAL SCENE IS RESERVED FOR THE CALL TO ACTION. It must be the final message the viewer sees
@@ -205,7 +202,8 @@ def _normalize_generated_scene_fields(storyboard_data: dict, aspect_ratio: str):
             else ""
         )
         normalized_layout = aliases["layout"].get(normalized_layout, normalized_layout)
-        if normalized_layout not in ALL_LAYOUTS:
+        # A globally valid layout can still be invalid for the selected ratio.
+        if normalized_layout not in compatible_layouts:
             replacement = next(
                 (value for value in compatible_layouts if value != "full_screen_overlay"),
                 "full_screen_overlay",
@@ -367,9 +365,6 @@ def _enforce_final_cta(storyboard: Storyboard, product, available_images: list[s
 
 
 def generate_scenes(product, available_images: list[str]):
-    if not available_images:
-        raise ValueError("At least one product image is required.")
-
     requested_duration = float(product.video_duration_seconds)
     minimum_count, maximum_count, target_count = scene_count_bounds(requested_duration)
     prompt = build_storyboard_prompt(product, available_images, target_count)
@@ -440,5 +435,20 @@ def generate_scenes(product, available_images: list[str]):
             current_transition = alternatives[(index - 1) % len(alternatives)]
             scene_item.transition = current_transition
         previous_transition = current_transition
+
+    # Every video must contain at least two context-specific frame-by-frame
+    # motion graphics. Only those two selected explanatory scenes are required;
+    # the remaining scenes may stay image-led, text-led, or animation-free.
+    active_animation_scenes = generate_animation_plans(
+        product,
+        storyboard,
+        available_images,
+    )
+
+    print(
+        f"Frame-by-frame motion graphics: "
+        f"{active_animation_scenes}/{len(storyboard.scenes)} scenes "
+        "(minimum required: 2). Other scenes keep their normal image/text layout."
+    )
 
     return storyboard.model_dump()

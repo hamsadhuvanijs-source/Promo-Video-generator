@@ -48,6 +48,8 @@ class ProductInput(BaseModel):
     aspect_ratio: Literal["16:9", "9:16", "1:1"] = "16:9"
     video_resolution: Literal["480p", "720p", "1080p", "1440p", "2160p"] = "1080p"
     tone: str = "Professional"
+    # "auto" follows the generated video palette; otherwise use a user-selected hex colour.
+    animation_color: str = Field(default="auto", pattern=r"^(auto|#[0-9A-Fa-f]{6})$")
     call_to_action: str
 
     # Product images

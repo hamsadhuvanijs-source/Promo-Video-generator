@@ -273,6 +273,7 @@ type FrameCanvasProps = {
   imageUrl: string;
   aspectRatio: AspectRatio;
   palette: Palette;
+  videoStyle: string;
   headerFontFamily: FontFamily;
   headerTextSize: number;
   contentFontFamily: FontFamily;
@@ -383,11 +384,84 @@ function InlineFrameText({
   );
 }
 
+function MotionGraphicsEditorOverlay({
+  scene, aspectRatio, palette, videoStyle, headerFontFamily, headerTextSize,
+  contentFontFamily, contentTextSize,
+}: {
+  scene: Scene;
+  aspectRatio: AspectRatio;
+  palette: Palette;
+  videoStyle: string;
+  headerFontFamily: FontFamily;
+  headerTextSize: number;
+  contentFontFamily: FontFamily;
+  contentTextSize: number;
+}) {
+  const [overlayUrl, setOverlayUrl] = useState("");
+  const enabled = Boolean(scene.motion_graphics?.enabled);
+  const requestBody = JSON.stringify({
+    scene,
+    aspect_ratio: aspectRatio,
+    video_resolution: "720p",
+    video_style: videoStyle,
+    palette,
+    header_font_family: headerFontFamily,
+    header_text_size: headerTextSize,
+    content_font_family: contentFontFamily,
+    content_text_size: contentTextSize,
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl = "";
+    setOverlayUrl("");
+    if (!enabled) return;
+
+    const controller = new AbortController();
+    fetch(`${API_URL}/preview-motion-graphics`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: requestBody,
+      signal: controller.signal,
+      cache: "no-store",
+    }).then(async (response) => {
+      if (!response.ok) throw new Error("Motion-graphics preview could not be rendered.");
+      return response.blob();
+    }).then((blob) => {
+      if (cancelled) return;
+      objectUrl = URL.createObjectURL(blob);
+      setOverlayUrl(objectUrl);
+    }).catch((error: unknown) => {
+      if (!cancelled && !(error instanceof DOMException && error.name === "AbortError")) {
+        console.error("Motion-graphics editor preview failed:", error);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [enabled, requestBody]);
+
+  if (!enabled || !overlayUrl) return null;
+  return (
+    <img
+      className="motion-graphics-editor-overlay"
+      src={overlayUrl}
+      alt=""
+      aria-hidden="true"
+      draggable={false}
+    />
+  );
+}
+
 function FrameCanvas({
   scene,
   imageUrl,
   aspectRatio,
   palette,
+  videoStyle,
   headerFontFamily,
   headerTextSize,
   contentFontFamily,
@@ -406,7 +480,20 @@ function FrameCanvas({
   onImageAspectRatio,
 }: FrameCanvasProps) {
   const previewSize = PREVIEW_SIZE_BY_ASPECT_RATIO[aspectRatio];
-  const layout = scene.image_filename ? scene.layout : "full_screen_overlay";
+  const motionPlan = scene.motion_graphics;
+  const panelLayouts: SceneLayout[] = [
+    "split_left", "split_right", "image_top", "image_bottom", "square_stack",
+    "square_split_left", "square_split_right", "square_split_cards",
+    "landscape_split_left", "landscape_split_right", "landscape_image_banner",
+    "landscape_split_cards", "portrait_stack", "portrait_split_cards",
+    "portrait_image_text_rows",
+  ];
+  const largeMotionGraphics = Boolean(
+    motionPlan?.enabled && motionPlan.placement === "large" && panelLayouts.includes(scene.layout)
+  );
+  // Image-free large-animation scenes still use their assigned split layout so
+  // the editor reserves the same text panel as the Python video renderer.
+  const layout = scene.image_filename || largeMotionGraphics ? scene.layout : "full_screen_overlay";
   const isManualLayout = Boolean(scene.image_bounds || scene.text_bounds);
   const imageBounds = scene.image_bounds || getDefaultBounds(layout, "image");
   const textBounds = scene.text_bounds || getDefaultBounds(layout, "text");
@@ -518,7 +605,7 @@ function FrameCanvas({
           style={getPaletteBackgroundStyle(palette)}
           aria-hidden="true"
         />
-        {imageUrl && (
+        {imageUrl && !largeMotionGraphics && (
           <div
             className={`manual-frame-element manual-frame-image${interactive && selectedElement === "image" ? " selected" : ""}${cropMode ? " crop-mode" : ""}`}
             style={{ ...boundsStyle(imageBounds), touchAction: interactive ? "none" : "auto" }}
@@ -578,7 +665,17 @@ function FrameCanvas({
             ))}
           </div>
         )}
-        {!imageUrl && <div className="scene-preview-empty">Designed text slide</div>}
+        {!imageUrl && !largeMotionGraphics && <div className="scene-preview-empty">Designed text slide</div>}
+        <MotionGraphicsEditorOverlay
+          scene={scene}
+          aspectRatio={aspectRatio}
+          palette={palette}
+          videoStyle={videoStyle}
+          headerFontFamily={headerFontFamily}
+          headerTextSize={headerTextSize}
+          contentFontFamily={contentFontFamily}
+          contentTextSize={contentTextSize}
+        />
         <div
           className={`scene-preview-copy manual-frame-element manual-frame-text${interactive && selectedElement === "text" ? " selected" : ""}`}
           style={{
@@ -633,7 +730,7 @@ function FrameCanvas({
         style={getPaletteBackgroundStyle(palette)}
         aria-hidden="true"
       />
-      {imageUrl
+      {imageUrl && !largeMotionGraphics
         ? <Image
             src={imageUrl}
             alt=""
@@ -647,7 +744,17 @@ function FrameCanvas({
               }
             }}
           />
-        : <div className="scene-preview-empty">Designed text slide</div>}
+        : (!largeMotionGraphics ? <div className="scene-preview-empty">Designed text slide</div> : null)}
+      <MotionGraphicsEditorOverlay
+        scene={scene}
+        aspectRatio={aspectRatio}
+        palette={palette}
+        videoStyle={videoStyle}
+        headerFontFamily={headerFontFamily}
+        headerTextSize={headerTextSize}
+        contentFontFamily={contentFontFamily}
+        contentTextSize={contentTextSize}
+      />
       <div
         className="scene-preview-copy"
         style={{
@@ -714,6 +821,7 @@ type ProductInput = {
   aspect_ratio?: AspectRatio;
   video_resolution?: VideoResolution;
   tone?: string;
+  animation_color?: string;
   call_to_action?: string;
   image_files?: string[];
   image_urls?: string[];
@@ -721,6 +829,63 @@ type ProductInput = {
   background_music_filename?: string | null;
   voiceover?: boolean;
   palette?: Palette;
+};
+
+type MotionGraphicElement = {
+  type:
+    | "line" | "polyline" | "circle" | "ring" | "rectangle" | "arrow" | "dot"
+    | "network_topology" | "sound_wave" | "data_flow" | "process_flow"
+    | "metric_gauge" | "radial_diagram" | "timeline" | "animated_chart"
+    | "comparison_visual" | "interface_mockup" | "exploded_product_view";
+  meaning: string;
+  points: { x: number; y: number }[];
+  center?: { x: number; y: number } | null;
+  radius: number;
+  color: string;
+  width: number;
+  delay_seconds: number;
+  duration_seconds: number;
+  animation: "draw" | "pulse" | "fade" | "move";
+  opacity: number;
+  keyframes?: {
+    time: number; x?: number | null; y?: number | null; scale?: number;
+    rotation?: number; opacity?: number | null;
+    easing?: "linear" | "ease_in" | "ease_out" | "ease_in_out";
+  }[];
+  config?: Record<string, unknown>;
+};
+type MotionRole = "accent" | "highlight" | "surface" | "surface_alt" | "text" | "muted";
+type MotionDrawingElement = {
+  id: string;
+  kind: "line" | "polyline" | "arrow" | "polygon" | "rect" | "rounded_rect" | "ellipse" | "arc" | "text";
+  bounds?: FrameBounds | null;
+  points?: { x: number; y: number }[];
+  text?: string;
+  stroke?: string | null;
+  fill?: string | null;
+  stroke_role?: MotionRole | null;
+  fill_role?: MotionRole | null;
+  start_angle?: number;
+  end_angle?: number;
+  stroke_width?: number;
+  font_size?: number;
+  corner_radius?: number;
+  opacity?: number;
+  bold?: boolean;
+  align?: "left" | "center" | "right";
+  appear_at?: number;
+};
+type MotionGraphicsPlan = {
+  enabled: boolean;
+  reason: string;
+  placement?: "large" | "filler";
+  safe_area?: FrameBounds | null;
+  elements: MotionGraphicElement[];
+  frames?: { time: number; elements: MotionDrawingElement[] }[];
+  static_elements?: MotionDrawingElement[];
+  duration_seconds?: number;
+  concept?: { subject?: string; components?: string[]; action?: string; outcome?: string };
+  accent_color?: string | null;
 };
 
 type Scene = {
@@ -741,6 +906,7 @@ type Scene = {
   image_stretch?: boolean;
   text_bounds?: FrameBounds | null;
   image_crop?: FrameCrop | null;
+  motion_graphics?: MotionGraphicsPlan | null;
 };
 type FrameGesture = {
   pointerId: number;
@@ -771,6 +937,67 @@ type Palette = {
   background_colors?: string[];
   background_angle?: number;
 };
+
+function RenderedScenePreview({
+  scene, aspectRatio, videoResolution, videoStyle, palette,
+  headerFontFamily, headerTextSize, contentFontFamily, contentTextSize,
+}: {
+  scene: Scene;
+  aspectRatio: AspectRatio;
+  videoResolution: VideoResolution;
+  videoStyle: string;
+  palette: Palette;
+  headerFontFamily: FontFamily;
+  headerTextSize: number;
+  contentFontFamily: FontFamily;
+  contentTextSize: number;
+}) {
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [failed, setFailed] = useState(false);
+  const requestBody = JSON.stringify({
+    scene, aspect_ratio: aspectRatio, video_resolution: videoResolution,
+    video_style: videoStyle, palette,
+    header_font_family: headerFontFamily, header_text_size: headerTextSize,
+    content_font_family: contentFontFamily, content_text_size: contentTextSize,
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl = "";
+    setPreviewUrl("");
+    setFailed(false);
+    const controller = new AbortController();
+    fetch(`${API_URL}/preview-scene`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: requestBody,
+      signal: controller.signal,
+      cache: "no-store",
+    }).then(async (response) => {
+      if (!response.ok) throw new Error("Scene preview could not be rendered.");
+      return response.blob();
+    }).then((blob) => {
+      if (cancelled) return;
+      objectUrl = URL.createObjectURL(blob);
+      setPreviewUrl(objectUrl);
+    }).catch((error: unknown) => {
+      if (!cancelled && !(error instanceof DOMException && error.name === "AbortError")) setFailed(true);
+    });
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [requestBody]);
+
+  return (
+    <div className="scene-preview rendered-scene-preview" style={{ aspectRatio: aspectRatio.replace(":", " / ") }} aria-label="Rendered video scene preview">
+      {previewUrl
+        ? <img src={previewUrl} alt="Rendered scene preview" />
+        : <div className="rendered-preview-status">{failed ? "Preview unavailable — check backend" : "Rendering accurate preview…"}</div>}
+    </div>
+  );
+}
 
 function getGradientColors(palette: Palette): string[] {
   const colors = palette.background_colors;
@@ -906,6 +1133,7 @@ export default function Home() {
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("16:9");
   const [videoResolution, setVideoResolution] = useState<VideoResolution>("1080p");
   const [tone, setTone] = useState("Professional");
+  const [animationColor, setAnimationColor] = useState("auto");
   const [backgroundMusic, setBackgroundMusic] = useState(true);
   const [audioSource, setAudioSource] = useState<"builtin" | "upload">("builtin");
   const [audioFile, setAudioFile] = useState<File | null>(null);
@@ -1316,10 +1544,6 @@ export default function Home() {
       setError("Please enter the product name and description.");
       return;
     }
-    if (images.length === 0) {
-      setError("Please upload at least one product image.");
-      return;
-    }
     setFormStep(2);
   }
 
@@ -1493,10 +1717,6 @@ export default function Home() {
       setError("Please enter the product name and description.");
       return;
     }
-    if (images.length === 0) {
-      setError("Please upload at least one product image.");
-      return;
-    }
     if (!Number.isFinite(duration) || duration < 5 || duration > 240) {
       setError("Video duration must be between 5 and 240 seconds.");
       return;
@@ -1512,23 +1732,28 @@ export default function Home() {
     setGenerationId(requestId);
     setProgressPercent(2);
     try {
-      setProgressStage("Uploading product images...");
-      const formData = new FormData();
-      images.forEach((image) => formData.append("files", image));
-      const uploadResponse = await fetch(`${API_URL}/upload-images`, { method: "POST", body: formData });
-      if (!uploadResponse.ok) throw new Error(await readApiError(uploadResponse, "Image upload failed."));
-      const uploadResult = await uploadResponse.json();
-      const uploadedImages: string[] = uploadResult.uploaded_images.map((image: { filename: string }) => image.filename);
-      if (uploadedImages.length !== images.length) {
-        throw new Error("The server did not confirm every uploaded image.");
+      let uploadedImages: string[] = [];
+      if (images.length > 0) {
+        setProgressStage("Uploading product images...");
+        const formData = new FormData();
+        images.forEach((image) => formData.append("files", image));
+        const uploadResponse = await fetch(`${API_URL}/upload-images`, { method: "POST", body: formData });
+        if (!uploadResponse.ok) throw new Error(await readApiError(uploadResponse, "Image upload failed."));
+        const uploadResult = await uploadResponse.json();
+        uploadedImages = uploadResult.uploaded_images.map((image: { filename: string }) => image.filename);
+        if (uploadedImages.length !== images.length) {
+          throw new Error("The server did not confirm every uploaded image.");
+        }
+        const previews: Record<string, string> = {};
+        uploadResult.uploaded_images.forEach((image: { filename: string }, index: number) => {
+          const selectedFile = images[index];
+          if (selectedFile) previews[image.filename] = URL.createObjectURL(selectedFile);
+        });
+        setImagePreviewUrls(previews);
+      } else {
+        setImagePreviewUrls({});
       }
       setProgressPercent(10);
-      const previews: Record<string, string> = {};
-      uploadResult.uploaded_images.forEach((image: { filename: string }, index: number) => {
-        const selectedFile = images[index];
-        if (selectedFile) previews[image.filename] = URL.createObjectURL(selectedFile);
-      });
-      setImagePreviewUrls(previews);
 
       let backgroundMusicFilename: string | null = null;
       if (backgroundMusic && audioSource === "upload" && audioFile) {
@@ -1557,6 +1782,7 @@ export default function Home() {
         aspect_ratio: aspectRatio,
         video_resolution: videoResolution,
         tone,
+        animation_color: animationColor === "auto" ? palette.accent : animationColor,
         call_to_action: callToAction.trim(),
         image_files: uploadedImages,
         background_music: backgroundMusic,
@@ -1959,9 +2185,6 @@ export default function Home() {
 
             <div className="scene-review-list">
               {storyboard.scenes.map((scene, index) => {
-                const imageUrl = scene.image_filename
-                  ? imagePreviewUrls[scene.image_filename] || getImageUrl(scene.image_filename)
-                  : "";
                 const aspectRatio = isAspectRatio(draftProduct.aspect_ratio)
                   ? draftProduct.aspect_ratio
                   : "16:9";
@@ -1974,6 +2197,9 @@ export default function Home() {
                     <div className="scene-edit-heading">
                       <div><span>SCENE {index + 1}</span><strong>{scene.duration_seconds.toFixed(1)} seconds</strong></div>
                       {scene.is_call_to_action && <small>Final call to action</small>}
+                      <small title={scene.motion_graphics?.reason || "No additional motion graphics planned."}>
+                        {scene.motion_graphics?.enabled ? "AI motion graphics" : "No extra motion graphics"}
+                      </small>
                     </div>
                     <button
                       type="button"
@@ -1988,20 +2214,16 @@ export default function Home() {
                         );
                       }}
                     >
-                      <FrameCanvas
+                      <RenderedScenePreview
                         scene={scene}
-                        imageUrl={imageUrl}
                         aspectRatio={aspectRatio}
+                        videoResolution={(draftProduct.video_resolution || "720p") as VideoResolution}
+                        videoStyle={draftProduct.video_style || "Modern"}
                         palette={palette}
                         headerFontFamily={previewHeaderFont}
                         headerTextSize={previewHeaderSize}
                         contentFontFamily={previewContentFont}
                         contentTextSize={previewContentSize}
-                        onImageAspectRatio={(imageAspectRatio) => {
-                          if (scene.image_filename) {
-                            imageAspectRatios.current[scene.image_filename] = imageAspectRatio;
-                          }
-                        }}
                       />
                     </button>
 
@@ -2145,6 +2367,7 @@ export default function Home() {
                         imageUrl={imageUrl}
                         aspectRatio={editorAspectRatio}
                         palette={palette}
+                        videoStyle={draftProduct.video_style || "Modern"}
                         headerFontFamily={draftProduct.header_font_family || draftProduct.font_family || headerFontFamily}
                         headerTextSize={draftProduct.header_text_size || draftProduct.text_size || headerTextSize}
                         contentFontFamily={draftProduct.content_font_family || draftProduct.font_family || contentFontFamily}
@@ -2229,7 +2452,7 @@ export default function Home() {
             <div className="create-intro">
               <h2>{formStep === 1 ? "Tell us about your product" : "Set up your video"}</h2>
               <p>{formStep === 1
-                ? "Add the product details and images that should appear in your video."
+                ? "Add the product details and any optional images for your video."
                 : "Choose the look, typography, colours, and audio for your video."}</p>
             </div>
 
@@ -2255,10 +2478,10 @@ export default function Home() {
                 <input id="video-duration" type="number" min="5" max="240" value={duration} onChange={(event) => setDuration(Number(event.target.value))} />
                 <p className="form-help">Choose a duration from 5 seconds up to 4 minutes.</p>
 
-                <label>Product images <b>*</b></label>
+                <label>Product images (optional)</label>
                 <input type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => setImages(Array.from(event.target.files || []))} />
                 {images.length > 0 && <p className="selected-images">{images.length} image(s) selected</p>}
-                <p className="image-guidance">Recommended: around {recommendedImageCount} images for a {duration}-second video. You can upload fewer or more.</p>
+                <p className="image-guidance">Optional: around {recommendedImageCount} images are recommended for a {duration}-second video.</p>
               </section>
             ) : (
               <section className="form-panel wizard-panel">
@@ -2310,6 +2533,30 @@ export default function Home() {
                   <option>Professional</option><option>Friendly</option><option>Persuasive</option><option>Exciting</option><option>Informative</option>
                 </select>
                 <p className="form-help">Influences wording and narration delivery.</p>
+
+                <label htmlFor="animation-color">Animation colour</label>
+                <div className="animation-color-control">
+                  <select
+                    id="animation-color"
+                    value={animationColor === "auto" ? "auto" : "custom"}
+                    onChange={(event) => {
+                      if (event.target.value === "auto") setAnimationColor("auto");
+                      else if (animationColor === "auto") setAnimationColor(palette.accent || "#4B91DC");
+                    }}
+                  >
+                    <option value="auto">Automatic (match the video palette)</option>
+                    <option value="custom">Choose a colour</option>
+                  </select>
+                  {animationColor !== "auto" && (
+                    <input
+                      type="color"
+                      aria-label="Choose animation colour"
+                      value={animationColor}
+                      onChange={(event) => setAnimationColor(event.target.value)}
+                    />
+                  )}
+                </div>
+                <p className="form-help">Controls the main colour used by motion graphics only. Text and details will retain enough contrast to stay readable.</p>
 
                 <label>Color palette</label>
                 <p className="form-help">Suggested from your video style and tone; applied throughout the video.</p>
