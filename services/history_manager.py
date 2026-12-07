@@ -36,10 +36,16 @@ def initialize_history():
                 duration_seconds REAL NOT NULL,
                 aspect_ratio TEXT NOT NULL,
                 input_json TEXT NOT NULL,
-                storyboard_json TEXT
+                storyboard_json TEXT,
+                token_usage_json TEXT NOT NULL DEFAULT '{}'
             )
             """
         )
+
+        # Add token usage to existing databases without discarding history.
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(video_history)")}
+        if "token_usage_json" not in columns:
+            connection.execute("ALTER TABLE video_history ADD COLUMN token_usage_json TEXT NOT NULL DEFAULT '{}' ")
 
         # Tracks one-time maintenance tasks, including legacy video import.
         connection.execute(
@@ -64,7 +70,9 @@ def initialize_history():
 def save_history_entry(
     product_data: dict,
     video_filename: str,
-    storyboard: dict
+    storyboard: dict,
+    display_name: str | None = None,
+    token_usage: dict | None = None,
 ) -> dict:
     """Save a successfully generated video and its original inputs."""
 
@@ -95,13 +103,14 @@ def save_history_entry(
                 duration_seconds,
                 aspect_ratio,
                 input_json,
-                storyboard_json
+                storyboard_json,
+                token_usage_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 entry_id,
-                product_name,
+                display_name or product_name,
                 product_name,
                 video_filename,
                 created_at,
@@ -109,6 +118,7 @@ def save_history_entry(
                 aspect_ratio,
                 json.dumps(product_data, ensure_ascii=False),
                 json.dumps(storyboard, ensure_ascii=False),
+                json.dumps(token_usage or {}, ensure_ascii=False),
             ),
         )
 
@@ -130,6 +140,7 @@ def _row_to_dict(row):
         "duration_seconds": row["duration_seconds"],
         "aspect_ratio": row["aspect_ratio"],
         "input_data": json.loads(row["input_json"]),
+        "token_usage": json.loads(row["token_usage_json"] or "{}"),
         "storyboard": (
             json.loads(row["storyboard_json"])
             if row["storyboard_json"]

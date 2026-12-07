@@ -10,6 +10,7 @@ import type {
 } from "react";
 import { contrastRatio } from "wcag-contrast-utils";
 import "./history.css";
+import BatchWorkspace from "./batch-workspace";
 
 const API_URL = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
 type FontFamily =
@@ -804,6 +805,8 @@ const FONT_FAMILY_STACKS: Record<FontFamily, string> = {
   Verdana: "Verdana, sans-serif",
 };
 
+type BatchPreviewProduct = { sno: string; product_name: string };
+
 type ProductInput = {
   legacy?: boolean;
   product_name?: string;
@@ -1095,6 +1098,7 @@ type HistoryEntry = {
   aspect_ratio: string;
   input_data: ProductInput;
   storyboard?: Storyboard | null;
+  token_usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number; api_calls?: number };
 };
 
 async function readApiError(response: Response, fallback: string) {
@@ -1130,6 +1134,14 @@ export default function Home() {
   const [contentFontFamily, setContentFontFamily] = useState<FontFamily>("Arial");
   const [contentTextSize, setContentTextSize] = useState(28);
   const [formStep, setFormStep] = useState<1 | 2>(1);
+  const [creationMode, setCreationMode] = useState<"single" | "batch">("single");
+  const [excelFile, setExcelFile] = useState<File | null>(null);
+  const [imagesZipFile, setImagesZipFile] = useState<File | null>(null);
+  const [batchPreviewProducts, setBatchPreviewProducts] = useState<BatchPreviewProduct[]>([]);
+  const [batchDurations, setBatchDurations] = useState<Record<string, number>>({});
+  const [batchPreviewLoading, setBatchPreviewLoading] = useState(false);
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
+  const [activeBatchProductId, setActiveBatchProductId] = useState<string | null>(null);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("16:9");
   const [videoResolution, setVideoResolution] = useState<VideoResolution>("1080p");
   const [tone, setTone] = useState("Professional");
@@ -1176,6 +1188,7 @@ export default function Home() {
   const [error, setError] = useState("");
 
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [batchHistory, setBatchHistory] = useState<Array<{id:string; name:string; status:string; summary:{total:number; completed:number; rendering:number; generating_storyboards:number; ready_for_review:number; failed:number}}>>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState("");
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
@@ -1187,6 +1200,38 @@ export default function Home() {
   const selectedEntry = history.find((entry) => entry.id === selectedEntryId) || null;
   // Approximate visual guideline only; this never blocks image uploads or generation.
   const recommendedImageCount = Math.max(1, Math.ceil(duration / 5));
+
+  useEffect(() => {
+    const savedBatchId = window.localStorage.getItem("product-video-active-batch");
+    if (savedBatchId) {
+      setActiveBatchId(savedBatchId);
+      setCreationMode("batch");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeBatchId) {
+      window.localStorage.setItem("product-video-active-batch", activeBatchId);
+    } else {
+      window.localStorage.removeItem("product-video-active-batch");
+    }
+  }, [activeBatchId]);
+
+
+  const refreshBatchHistory = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_URL}/batches`, { cache: "no-store" });
+      if (!response.ok) return;
+      const result = await response.json();
+      setBatchHistory(Array.isArray(result.batches) ? result.batches : []);
+    } catch { /* keep the last known batch list visible while offline */ }
+  }, []);
+
+  useEffect(() => {
+    void refreshBatchHistory();
+    const timer = window.setInterval(() => { void refreshBatchHistory(); }, 4000);
+    return () => window.clearInterval(timer);
+  }, [refreshBatchHistory]);
 
   const refreshHistory = useCallback(async (): Promise<HistoryEntry[]> => {
     setHistoryError("");
@@ -1278,6 +1323,13 @@ export default function Home() {
   }, [editingSceneIndex]);
 
   function startNewVideo() {
+    setCreationMode("single");
+    setActiveBatchId(null);
+    setActiveBatchProductId(null);
+    setExcelFile(null);
+    setImagesZipFile(null);
+    setBatchPreviewProducts([]);
+    setBatchDurations({});
     setSelectedEntryId(null);
     setEditingHistoryEntryId(null);
     setPhase("create");
@@ -1538,13 +1590,47 @@ export default function Home() {
     });
   }
 
-  function continueToVideoSettings() {
+  async function continueToVideoSettings() {
     setError("");
-    if (!productName.trim() || !description.trim()) {
-      setError("Please enter the product name and description.");
+    if (creationMode === "single") {
+      if (!productName.trim() || !description.trim()) {
+        setError("Please enter the product name and description.");
+        return;
+      }
+      setFormStep(2);
       return;
     }
-    setFormStep(2);
+
+    if (!excelFile || !imagesZipFile) {
+      setError("Upload both the Excel product sheet and the product-images ZIP file.");
+      return;
+    }
+
+    setBatchPreviewLoading(true);
+    try {
+      const previewForm = new FormData();
+      previewForm.append("excel_file", excelFile);
+      const response = await fetch(`${API_URL}/batches/preview`, {
+        method: "POST",
+        body: previewForm,
+      });
+      if (!response.ok) {
+        throw new Error(await readApiError(response, "Could not read products from the Excel file."));
+      }
+      const result = await response.json();
+      const products: BatchPreviewProduct[] = Array.isArray(result.products) ? result.products : [];
+      if (!products.length) throw new Error("No products were found in the Excel file.");
+
+      setBatchPreviewProducts(products);
+      setBatchDurations((current) => Object.fromEntries(
+        products.map((product) => [product.sno, current[product.sno] ?? 20]),
+      ));
+      setFormStep(2);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not read products from the Excel file.");
+    } finally {
+      setBatchPreviewLoading(false);
+    }
   }
 
   function renderPaletteControls() {
@@ -1817,8 +1903,79 @@ export default function Home() {
     }
   }
 
+  async function generateBatch() {
+    setError("");
+    if (!excelFile || !imagesZipFile) {
+      setError("Upload both the Excel product sheet and the product-images ZIP file.");
+      return;
+    }
+    if (!batchPreviewProducts.length) {
+      setError("Read the Excel product list before generating storyboards.");
+      return;
+    }
+    for (const product of batchPreviewProducts) {
+      const productDuration = Number(batchDurations[product.sno]);
+      if (!Number.isInteger(productDuration) || productDuration < 5 || productDuration > 240) {
+        setError(`Enter a valid duration between 5 and 240 seconds for ${product.product_name}.`);
+        return;
+      }
+    }
+
+    setLoading(true);
+    try {
+      const formData = new FormData();
+      formData.append("excel_file", excelFile);
+      formData.append("images_zip", imagesZipFile);
+      formData.append("durations", JSON.stringify(batchDurations));
+
+      const response = await fetch(`${API_URL}/batches`, { method: "POST", body: formData });
+      if (!response.ok) throw new Error(await readApiError(response, "Could not start batch generation."));
+      const result = await response.json();
+      setActiveBatchId(result.batch.id);
+      setActiveBatchProductId(null);
+      setProgressStatus("idle");
+      setProgressStage("");
+      setGenerationId(null);
+      setCreationMode("batch");
+      setSelectedEntryId(null);
+      setPhase("create");
+      setFormStep(1);
+      setBatchPreviewProducts([]);
+      setBatchDurations({});
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start batch generation.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function approveStoryboard() {
     if (!draftProduct || !storyboard) return;
+    if (activeBatchId && activeBatchProductId) {
+      setError("");
+      setLoading(true);
+      try {
+        const response = await fetch(
+          `${API_URL}/batches/${encodeURIComponent(activeBatchId)}/products/${encodeURIComponent(activeBatchProductId)}/render`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ product: draftProduct, storyboard, palette }),
+          },
+        );
+        if (!response.ok) throw new Error(await readApiError(response, "Could not start rendering this product."));
+        setPhase("create");
+        setDraftProduct(null);
+        setStoryboard(null);
+        setActiveBatchProductId(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not start rendering this product.");
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     const editedEntryId = editingHistoryEntryId;
     setError("");
     setLoading(true);
@@ -1942,6 +2099,21 @@ export default function Home() {
     );
   }
 
+  function switchCreationMode(mode: "single" | "batch") {
+    setCreationMode(mode);
+    setSelectedEntryId(null);
+    setEditingHistoryEntryId(null);
+    setActiveBatchProductId(null);
+    setPhase("create");
+    setFormStep(1);
+    setError("");
+    setProgressStatus("idle");
+    setProgressStage("");
+    setGenerationId(null);
+    setDraftProduct(null);
+    setStoryboard(null);
+  }
+
   return (
     <main className="studio-shell">
       <aside className="studio-sidebar">
@@ -1954,6 +2126,21 @@ export default function Home() {
           <span className="new-video-plus">＋</span>
           New video
         </button>
+
+        <div className="sidebar-section-heading"><span>Your batches</span><button className="sidebar-refresh" onClick={() => void refreshBatchHistory()} title="Refresh batches" aria-label="Refresh batches">↻</button></div>
+        <div className="sidebar-history-list">
+          {batchHistory.length === 0 && <p className="sidebar-hint">Your batch projects will appear here.</p>}
+          {batchHistory.map((batch) => (
+            <button key={batch.id} className={`history-select-button ${activeBatchId === batch.id && !selectedEntryId ? "active" : ""}`} onClick={() => {
+              setActiveBatchId(batch.id); setCreationMode("batch"); setActiveBatchProductId(null);
+              setSelectedEntryId(null); setEditingHistoryEntryId(null); setPhase("create");
+              setDraftProduct(null); setStoryboard(null); setError("");
+            }}>
+              <span className="history-item-icon">▦</span>
+              <span className="history-item-text"><strong>{batch.name}</strong><small>{batch.summary.completed}/{batch.summary.total} completed · {batch.status.replace(/_/g," ")}</small></span>
+            </button>
+          ))}
+        </div>
 
         <div className="sidebar-section-heading">
           <span>Your videos</span>
@@ -2024,6 +2211,12 @@ export default function Home() {
             <span className="topbar-eyebrow">PRODUCT VIDEO GENERATOR</span>
             <h1>{selectedEntry ? selectedEntry.display_name : "Create a promotional video"}</h1>
           </div>
+          {!selectedEntry && phase !== "review" && (
+            <div className="creation-mode-tabs" role="group" aria-label="Generation mode">
+              <button className={creationMode === "single" ? "active" : ""} onClick={() => switchCreationMode("single")}>Single video</button>
+              <button className={creationMode === "batch" ? "active" : ""} onClick={() => switchCreationMode("batch")}>Batch videos</button>
+            </div>
+          )}
           {selectedEntry && (
             <button className="topbar-new-button" onClick={startNewVideo}>＋ New video</button>
           )}
@@ -2077,14 +2270,63 @@ export default function Home() {
               {selectedEntry.storyboard && !selectedEntry.input_data.legacy && (
                 <p className="edit-copy-note">Edits create a new history entry; this original video will remain unchanged.</p>
               )}
+              <section className="token-usage-panel">
+                <h3>Token usage</h3>
+                {selectedEntry.token_usage && (selectedEntry.token_usage.total_tokens || selectedEntry.token_usage.api_calls) ? (
+                  <div className="token-usage-grid">
+                    <div><span>Input tokens</span><strong>{Number(selectedEntry.token_usage.input_tokens || 0).toLocaleString()}</strong></div>
+                    <div><span>Output tokens</span><strong>{Number(selectedEntry.token_usage.output_tokens || 0).toLocaleString()}</strong></div>
+                    <div><span>Total tokens</span><strong>{Number(selectedEntry.token_usage.total_tokens || 0).toLocaleString()}</strong></div>
+                    <div><span>Gemini API calls</span><strong>{Number(selectedEntry.token_usage.api_calls || 0).toLocaleString()}</strong></div>
+                  </div>
+                ) : <p className="edit-copy-note">Token usage was not recorded for this video.</p>}
+              </section>
               {renderInputDetails(selectedEntry)}
             </section>
           </div>
+        ) : activeBatchId && creationMode === "batch" && phase !== "review" ? (
+          <BatchWorkspace
+            batchId={activeBatchId}
+            onHistoryRefresh={() => { void refreshHistory(); void refreshBatchHistory(); }}
+            onOpenVideo={(historyId) => {
+              void refreshHistory().then((entries) => {
+                if (entries.some((entry) => entry.id === historyId)) {
+                  setSelectedEntryId(historyId); setPhase("create"); setActiveBatchProductId(null);
+                }
+              });
+            }}
+            onFinishBatch={startNewVideo}
+            onNewBatch={() => {
+              setActiveBatchId(null);
+              setActiveBatchProductId(null);
+              setExcelFile(null);
+              setImagesZipFile(null);
+              setBatchPreviewProducts([]);
+              setBatchDurations({});
+              setFormStep(1);
+              setPhase("create");
+              setError("");
+            }}
+            onReview={(item) => {
+              setActiveBatchProductId(item.id);
+              setProgressStatus("idle");
+              setProgressStage("");
+              setGenerationId(null);
+              setDraftProduct(item.product as ProductInput);
+              setStoryboard(item.storyboard as unknown as Storyboard);
+              setPalette(normalizePalette(item.palette as Partial<Palette>));
+              setManualNarration({});
+              setImagePreviewUrls({});
+              imageAspectRatios.current = {};
+              setPhase("review");
+              setError("");
+            }}
+          />
         ) : phase === "review" && storyboard && draftProduct ? (
           <div className="create-view storyboard-review">
             <div className="create-intro">
               <div className="create-icon">✎</div>
-              <h2>{editingHistoryEntryId ? "Edit the rendered video" : "Review your storyboard"}</h2>
+              <h2>{editingHistoryEntryId ? "Edit the rendered video" : activeBatchProductId ? `Review storyboard · Product ${draftProduct.product_name}` : "Review your storyboard"}</h2>
               <p>{editingHistoryEntryId
                 ? "Make frame changes and render a revised copy. Saved images and storyboard are reused; the MP4 must be encoded again because its scenes and transitions are combined. Your existing video will remain in History."
                 : "Click a frame to enlarge it, then double-click text to edit it in place. Choose an image or update narration below."}</p>
@@ -2415,7 +2657,13 @@ export default function Home() {
               <button
                 className="topbar-new-button"
                 onClick={() => {
-                  if (editingHistoryEntryId) {
+                  if (activeBatchProductId) {
+                    setActiveBatchProductId(null);
+                    setDraftProduct(null);
+                    setStoryboard(null);
+                    setPhase("create");
+                    setError("");
+                  } else if (editingHistoryEntryId) {
                     setSelectedEntryId(editingHistoryEntryId);
                     setEditingHistoryEntryId(null);
                     setDraftProduct(null);
@@ -2428,7 +2676,7 @@ export default function Home() {
                 }}
                 disabled={loading}
               >
-                {editingHistoryEntryId ? "Back to video" : "Back to settings"}
+                {activeBatchProductId ? "Back to batch" : editingHistoryEntryId ? "Back to video" : "Back to settings"}
               </button>
               <button className="generate-video-button" onClick={() => void approveStoryboard()} disabled={loading}>
                 {loading
@@ -2441,23 +2689,51 @@ export default function Home() {
           <div className={`create-view creation-wizard step-${formStep}`}>
             <div className="wizard-stepper" aria-label="Video creation steps">
               <div className={`wizard-step ${formStep === 1 ? "active" : "complete"}`} aria-current={formStep === 1 ? "step" : undefined}>
-                <span>1</span><div><strong>Product info</strong><small>Details and images</small></div>
+                <span>1</span><div><strong>{creationMode === "batch" ? "Batch files" : "Product info"}</strong><small>{creationMode === "batch" ? "Excel and image ZIP" : "Details and images"}</small></div>
               </div>
               <div className={`wizard-step-line ${formStep === 2 ? "complete" : ""}`} />
               <div className={`wizard-step ${formStep === 2 ? "active" : ""}`} aria-current={formStep === 2 ? "step" : undefined}>
-                <span>2</span><div><strong>Video settings</strong><small>Style and sound</small></div>
+                <span>2</span><div><strong>{creationMode === "batch" ? "Product durations" : "Video settings"}</strong><small>{creationMode === "batch" ? "Set each product length" : "Style and sound"}</small></div>
               </div>
             </div>
 
             <div className="create-intro">
-              <h2>{formStep === 1 ? "Tell us about your product" : "Set up your video"}</h2>
+              <h2>{formStep === 1
+                ? (creationMode === "batch" ? "Set up a product batch" : "Tell us about your product")
+                : (creationMode === "batch" ? "Set duration for each product" : "Set up your video")}</h2>
               <p>{formStep === 1
-                ? "Add the product details and any optional images for your video."
-                : "Choose the look, typography, colours, and audio for your video."}</p>
+                ? creationMode === "batch"
+                  ? "Upload an Excel sheet of products and a ZIP containing a separate S.No folder for each product."
+                  : "Add the product details and any optional images for your video."
+                : creationMode === "batch"
+                  ? "Choose a duration for each product. Storyboards will use the default video settings, which you can change later while reviewing each storyboard."
+                  : "Choose the look, typography, colours, and audio settings for this video."}</p>
             </div>
 
             {formStep === 1 ? (
               <section className="form-panel wizard-panel">
+                {creationMode === "batch" ? (
+                  <>
+                    <div className="form-panel-heading"><span>01</span><h2>Batch input files</h2></div>
+                    <div className="batch-excel-heading">
+                      <label htmlFor="batch-excel">Product details Excel file <b>*</b></label>
+                      <a href="/api/batch-template" download="product-video-batch-template.xlsx">Download Excel template</a>
+                    </div>
+                    <input id="batch-excel" type="file" accept=".xlsx,.xlsm" onChange={(event) => { setExcelFile(event.target.files?.[0] || null); setBatchPreviewProducts([]); setBatchDurations({}); }} />
+                    {excelFile && <p className="selected-images">Selected: {excelFile.name}</p>}
+                    <p className="form-help">Required columns: S.No, Product Name and Description. Optional columns: Features, Target Audience and Call to Action.</p>
+                    <label htmlFor="batch-images-zip">Product images ZIP file <b>*</b></label>
+                    <input id="batch-images-zip" type="file" accept=".zip,application/zip" onChange={(event) => setImagesZipFile(event.target.files?.[0] || null)} />
+                    {imagesZipFile && <p className="selected-images">Selected: {imagesZipFile.name}</p>}
+                    <p className="form-help">Inside the ZIP, create one folder per product and name each folder with its Excel S.No. Put that product's images directly inside its folder.</p>
+                    <p className="image-guidance">Image guideline: provide approximately 1 product image for every 5 seconds of video (for example, about 4 images for a 20-second video). You can choose each product's duration on the next page.</p>
+                    <div className="batch-upload-example">
+                      <strong>Example ZIP structure</strong>
+                      <code>product_images.zip / 1 / image1.jpg, image2.jpg / 2 / image1.jpg / 3 / image1.jpg, image2.jpg</code>
+                    </div>
+                  </>
+                ) : (
+                  <>
                 <div className="form-panel-heading"><span>01</span><h2>Product information</h2></div>
                 <label>Product name <b>*</b></label>
                 <input value={productName} onChange={(event) => setProductName(event.target.value)} placeholder="e.g. Wireless Headphones" />
@@ -2482,6 +2758,45 @@ export default function Home() {
                 <input type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => setImages(Array.from(event.target.files || []))} />
                 {images.length > 0 && <p className="selected-images">{images.length} image(s) selected</p>}
                 <p className="image-guidance">Optional: around {recommendedImageCount} images are recommended for a {duration}-second video.</p>
+                  </>
+                )}
+              </section>
+            ) : creationMode === "batch" ? (
+              <section className="form-panel wizard-panel batch-duration-panel">
+                <div className="form-panel-heading"><span>02</span><h2>Product video durations</h2></div>
+                <p className="form-help">The product names below were extracted from your Excel sheet. Set a duration for each video; the recommended image count is approximately one image per five seconds.</p>
+                <div className="batch-duration-list">
+                  {batchPreviewProducts.map((product) => {
+                    const productDuration = batchDurations[product.sno] ?? 20;
+                    const displayedDuration = Number.isFinite(productDuration) ? productDuration : "";
+                    const recommendedImages = Math.max(1, Math.ceil((Number.isFinite(productDuration) ? productDuration : 20) / 5));
+                    return (
+                      <div className="batch-duration-row" key={product.sno}>
+                        <div className="batch-duration-product">
+                          <span className="batch-product-number">{product.sno}</span>
+                          <div><strong>{product.product_name}</strong><small>Excel S.No. {product.sno}</small></div>
+                        </div>
+                        <label className="batch-duration-input-label" htmlFor={`batch-duration-${product.sno}`}>
+                          Duration (seconds)
+                          <input
+                            id={`batch-duration-${product.sno}`}
+                            type="number"
+                            min="5"
+                            max="240"
+                            step="1"
+                            value={displayedDuration}
+                            onChange={(event) => setBatchDurations((current) => ({
+                              ...current,
+                              [product.sno]: event.target.value === "" ? Number.NaN : Number(event.target.value),
+                            }))}
+                          />
+                          <small>Approx. {recommendedImages} image(s) recommended</small>
+                        </label>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="form-help">Default video settings will be applied automatically. You can edit the storyboard, palette, typography and other available settings individually during review.</p>
               </section>
             ) : (
               <section className="form-panel wizard-panel">
@@ -2597,17 +2912,21 @@ export default function Home() {
 
             <div className="wizard-actions">
               {formStep === 2 && (
-                <button className="topbar-new-button" onClick={() => { setError(""); setFormStep(1); }} disabled={loading}>
-                  Back to product info
+                <button className="topbar-new-button" onClick={() => { setError(""); setFormStep(1); }} disabled={loading || batchPreviewLoading}>
+                  {creationMode === "batch" ? "Back to batch files" : "Back to product info"}
                 </button>
               )}
               {formStep === 1 ? (
-                <button className="generate-video-button" onClick={continueToVideoSettings}>
-                  Next: video settings <span aria-hidden="true">→</span>
+                <button className="generate-video-button" onClick={() => void continueToVideoSettings()} disabled={batchPreviewLoading}>
+                  {batchPreviewLoading
+                    ? <><span className="button-spinner" /> Reading Excel products…</>
+                    : <>Next: {creationMode === "batch" ? "product durations" : "video settings"} <span aria-hidden="true">→</span></>}
                 </button>
               ) : (
-                <button className="generate-video-button" onClick={generateVideo} disabled={loading}>
-                  {loading ? <><span className="button-spinner" /> Generating storyboard ({progressPercent}%)…</> : <>✦ Generate storyboard</>}
+                <button className="generate-video-button" onClick={creationMode === "batch" ? generateBatch : generateVideo} disabled={loading}>
+                  {loading
+                    ? <><span className="button-spinner" /> {creationMode === "batch" ? "Starting batch…" : "Generating storyboard…"}</>
+                    : creationMode === "batch" ? <>✦ Generate batch storyboards</> : <>✦ Generate storyboard</>}
                 </button>
               )}
             </div>

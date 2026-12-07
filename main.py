@@ -1,11 +1,15 @@
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+import asyncio
+import json
+import re
 import uuid
 import time
 import io
+import zipfile
 from threading import Lock
 
-from fastapi import FastAPI, UploadFile, File, Header, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
@@ -17,10 +21,12 @@ from models.product import ProductInput
 from models.storyboard import Storyboard, Scene
 from services.asset_manager import IMAGE_DIR, save_uploaded_image, download_image, process_image
 from services.audio_generator import generate_voiceover, mix_audio_tracks
+from services.llm_manager import track_token_usage
 from services.scene_generator import generate_scenes, normalize_scene_durations
 from services.storyboard_validator import validate_storyboard
 from services.video_renderer import get_video_dimensions, render_video, create_scene_clip, create_scene_motion_overlay, resolve_palette, resolve_style
 from services.history_manager import get_history, get_history_entry, rename_history_entry, save_history_entry
+from services.batch_manager import create_batch, get_batch, get_batch_product, list_batches, update_batch_product
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "outputs"
@@ -32,6 +38,11 @@ MAX_AUDIO_SIZE = 50 * 1024 * 1024
 ALLOWED_AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".aac", ".ogg"}
 _generation_progress: dict[str, dict] = {}
 _generation_progress_lock = Lock()
+_batch_tasks: set[asyncio.Task] = set()
+MAX_BATCH_PRODUCTS = 100
+MAX_ZIP_UPLOAD_SIZE = 250 * 1024 * 1024
+MAX_ZIP_UNCOMPRESSED_SIZE = 500 * 1024 * 1024
+MAX_ZIP_IMAGE_COUNT = 2000
 
 class RenameVideoRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=120)
@@ -254,6 +265,527 @@ def get_generation_progress(generation_id: str):
     return progress
 
 
+
+
+def _normalise_excel_header(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
+
+
+def _excel_serial_number(value: Any) -> str:
+    if value is None:
+        raise ValueError("Every product row must have an S.No value.")
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, int):
+        return str(value)
+    result = str(value).strip()
+    if not result:
+        raise ValueError("Every product row must have an S.No value.")
+    return result
+
+
+def _split_excel_features(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        values = value
+    else:
+        values = re.split(r"[,\n;|]", str(value))
+    return [str(item).strip() for item in values if str(item).strip()]
+
+
+def _read_batch_excel(content: bytes) -> list[dict[str, Any]]:
+    try:
+        from openpyxl import load_workbook
+        workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    except Exception as error:
+        raise ValueError("Could not read the Excel file. Please upload a valid .xlsx or .xlsm workbook.") from error
+
+    try:
+        sheet = workbook.active
+        rows = sheet.iter_rows(values_only=True)
+        header_row = next(rows, None)
+        if not header_row:
+            raise ValueError("The Excel sheet is empty.")
+
+        header_map = {_normalise_excel_header(value): index for index, value in enumerate(header_row) if value is not None}
+        aliases = {
+            "sno": ("sno", "serialno", "serialnumber", "productno", "productnumber", "id"),
+            "product_name": ("productname", "name", "product"),
+            "description": ("description", "productdescription", "details"),
+            "features": ("features", "productfeatures", "keyfeatures"),
+            "target_audience": ("targetaudience", "audience", "targetmarket"),
+            "call_to_action": ("calltoaction", "cta", "action"),
+        }
+        columns: dict[str, int] = {}
+        for field, names in aliases.items():
+            for name in names:
+                if name in header_map:
+                    columns[field] = header_map[name]
+                    break
+
+        missing = [field for field in ("sno", "product_name", "description") if field not in columns]
+        if missing:
+            raise ValueError(
+                "Excel is missing required columns: " + ", ".join(
+                    {"sno": "S.No", "product_name": "Product Name", "description": "Description"}[field]
+                    for field in missing
+                ) + "."
+            )
+
+        products = []
+        seen_snos = set()
+        for row_number, values in enumerate(rows, start=2):
+            if not values or all(value is None or str(value).strip() == "" for value in values):
+                continue
+
+            def cell(field: str):
+                index = columns.get(field)
+                return values[index] if index is not None and index < len(values) else None
+
+            sno = _excel_serial_number(cell("sno"))
+            if sno in seen_snos:
+                raise ValueError(f"Duplicate S.No '{sno}' found in Excel row {row_number}.")
+            seen_snos.add(sno)
+
+            product_name = str(cell("product_name") or "").strip()
+            description = str(cell("description") or "").strip()
+            if not product_name or not description:
+                raise ValueError(f"Excel row {row_number} must contain Product Name and Description.")
+
+            products.append({
+                "sno": sno,
+                "product_name": product_name,
+                "description": description,
+                "features": _split_excel_features(cell("features")),
+                "target_audience": str(cell("target_audience") or "").strip() or None,
+                "call_to_action": str(cell("call_to_action") or "").strip() or "Learn more",
+            })
+
+        if not products:
+            raise ValueError("The Excel sheet does not contain any product rows.")
+        if len(products) > MAX_BATCH_PRODUCTS:
+            raise ValueError(f"A batch can contain at most {MAX_BATCH_PRODUCTS} products.")
+        return products
+    finally:
+        workbook.close()
+
+
+def _extract_batch_zip(content: bytes, product_snos: set[str]) -> dict[str, list[str]]:
+    if len(content) > MAX_ZIP_UPLOAD_SIZE:
+        raise ValueError("The product image ZIP cannot exceed 250 MB.")
+
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(content))
+    except Exception as error:
+        raise ValueError("Could not read the ZIP file. Please upload a valid product-images ZIP.") from error
+
+    image_map: dict[str, list[str]] = {sno: [] for sno in product_snos}
+    total_uncompressed = 0
+    image_count = 0
+
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > MAX_ZIP_IMAGE_COUNT + 500:
+            raise ValueError("The ZIP contains too many files.")
+        for info in infos:
+            if info.is_dir():
+                continue
+            raw_name = info.filename.replace("\\", "/")
+            path = PurePosixPath(raw_name)
+            if path.is_absolute() or ".." in path.parts:
+                raise ValueError("The ZIP contains an unsafe file path.")
+            parts = [part for part in path.parts if part not in ("", ".")]
+            if not parts or any(part.startswith("__MACOSX") for part in parts):
+                continue
+            filename = parts[-1]
+            if filename == ".DS_Store":
+                continue
+
+            # Accept 1/image.jpg and optional wrapper directories such as
+            # product_images/1/image.jpg or uploads/product_images/1/image.jpg.
+            matching_folders = [
+                index for index, part in enumerate(parts[:-1])
+                if part in product_snos
+            ]
+            if len(matching_folders) != 1:
+                folder = parts[0] if len(parts) > 1 else "(root)"
+                raise ValueError(
+                    f"ZIP path '{raw_name}' must be inside exactly one folder named with an Excel S.No."
+                )
+            folder_index = matching_folders[0]
+            folder = parts[folder_index]
+            if len(parts) - folder_index != 2:
+                raise ValueError("Place product images directly inside each S.No folder.")
+
+            suffix = Path(filename).suffix.lower()
+            if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+                continue
+
+            total_uncompressed += info.file_size
+            image_count += 1
+            if info.file_size > 10 * 1024 * 1024:
+                raise ValueError(f"Image '{filename}' exceeds the 10 MB image limit.")
+            if total_uncompressed > MAX_ZIP_UNCOMPRESSED_SIZE:
+                raise ValueError("The uncompressed product images exceed 500 MB.")
+            if image_count > MAX_ZIP_IMAGE_COUNT:
+                raise ValueError("The ZIP contains too many product images.")
+
+            try:
+                saved = save_uploaded_image(archive.read(info))
+            except ValueError as error:
+                raise ValueError(f"Invalid image in product folder {folder}: {error}") from error
+            image_map[folder].append(saved["filename"])
+
+    missing = [sno for sno, filenames in image_map.items() if not filenames]
+    if missing:
+        raise ValueError(
+            "No valid product images were found for S.No: " + ", ".join(sorted(missing, key=lambda value: (not value.isdigit(), value))) + "."
+        )
+    return image_map
+
+
+async def _generate_one_batch_storyboard(batch_id: str, item: dict, semaphore: asyncio.Semaphore):
+    product_id = item["id"]
+    async with semaphore:
+        update_batch_product(
+            batch_id, product_id,
+            status="generating_storyboard",
+            stage="Generating storyboard",
+            progress=5,
+            error="",
+        )
+        try:
+            product = ProductInput.model_validate(item["product"])
+            images = item["image_files"]
+            def update_storyboard_progress(percent: int, stage: str):
+                update_batch_product(
+                    batch_id, product_id,
+                    status="generating_storyboard",
+                    stage=stage,
+                    progress=percent,
+                    error="",
+                )
+
+            with track_token_usage() as usage:
+                storyboard_model = await run_in_threadpool(
+                    generate_scenes, product, images, update_storyboard_progress
+                )
+            storyboard = _storyboard_dict(storyboard_model)
+            palette = await run_in_threadpool(resolve_palette, product.video_style, product.tone)
+            update_batch_product(
+                batch_id, product_id,
+                status="storyboard_ready",
+                stage="Storyboard ready for review",
+                progress=100,
+                storyboard=storyboard,
+                palette=palette,
+                token_usage=usage,
+                error="",
+            )
+        except Exception as error:
+            print(f"Batch storyboard generation failed for {item['product_name']}:", error)
+            update_batch_product(
+                batch_id, product_id,
+                status="failed",
+                stage="Storyboard generation failed",
+                progress=0,
+                error=str(error),
+            )
+
+
+async def _generate_batch_storyboards(batch_id: str):
+    batch = get_batch(batch_id)
+    if not batch:
+        return
+    semaphore = asyncio.Semaphore(5)
+    tasks = [
+        _generate_one_batch_storyboard(batch_id, item, semaphore)
+        for item in batch["products"]
+        if item["status"] in {"queued", "generating_storyboard"}
+    ]
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _render_batch_product(
+    batch_id: str,
+    product_id: str,
+    product: ProductInput,
+    storyboard: dict,
+    available_images: list[str],
+    palette: dict[str, Any],
+):
+    generation_id = uuid.uuid4().hex
+    batch = get_batch(batch_id)
+    batch_name = batch["name"] if batch else "Product batch"
+    item_state = get_batch_product(batch_id, product_id) or {}
+    try:
+        with track_token_usage(initial=item_state.get("token_usage", {})) as usage:
+            render_task = asyncio.create_task(
+                _render_and_save_video(
+                    product,
+                    storyboard,
+                    available_images,
+                    palette=palette,
+                    generation_id=generation_id,
+                    history_display_name=f"{product.product_name} · Batch: {batch_name}",
+                    token_usage_ref=usage,
+                )
+            )
+            while not render_task.done():
+                progress = _get_generation_progress(generation_id)
+                if progress:
+                    update_batch_product(
+                        batch_id, product_id,
+                        status="rendering",
+                        stage=progress.get("stage") or "Rendering video",
+                        progress=progress.get("progress", 0),
+                        error=progress.get("error") or "",
+                    )
+                await asyncio.sleep(0.6)
+            result = await render_task
+            final_usage = dict(usage)
+        update_batch_product(
+            batch_id, product_id,
+            status="completed",
+            stage="Video generated successfully",
+            progress=100,
+            storyboard=result["storyboard"],
+            palette=palette,
+            history_id=result["history_id"],
+            video_filename=result["video"]["filename"],
+            token_usage=final_usage,
+            error="",
+        )
+    except Exception as error:
+        print(f"Batch video rendering failed for product {product_id}:", error)
+        update_batch_product(
+            batch_id, product_id,
+            status="failed",
+            stage="Video rendering failed",
+            progress=0,
+            error=str(error),
+        )
+
+
+@app.on_event("startup")
+async def resume_persisted_batches():
+    """Resume unfinished batch work after a backend restart."""
+    for batch in list_batches():
+        storyboard_items = [item for item in batch["products"] if item["status"] in {"queued", "generating_storyboard"}]
+        if storyboard_items:
+            task = asyncio.create_task(_generate_batch_storyboards(batch["id"]))
+            _batch_tasks.add(task)
+            task.add_done_callback(_batch_tasks.discard)
+        for item in batch["products"]:
+            if item["status"] != "rendering":
+                continue
+            if not item.get("storyboard"):
+                update_batch_product(batch["id"], item["id"], status="storyboard_ready", stage="Storyboard ready for review", progress=100)
+                continue
+            try:
+                product_data = dict(item["product"])
+                product_data["image_files"] = item["image_files"]
+                product = ProductInput.model_validate(product_data)
+                task = asyncio.create_task(_render_batch_product(
+                    batch["id"], item["id"], product, item["storyboard"],
+                    item["image_files"], item.get("palette") or resolve_palette(product.video_style, product.tone),
+                ))
+                _batch_tasks.add(task)
+                task.add_done_callback(_batch_tasks.discard)
+            except Exception as error:
+                update_batch_product(batch["id"], item["id"], status="failed", stage="Could not resume rendering", progress=0, error=str(error))
+
+
+@app.post("/batches/preview")
+async def preview_batch_products(excel_file: UploadFile = File(...)):
+    excel_content = await excel_file.read(20 * 1024 * 1024 + 1)
+    await excel_file.close()
+    if len(excel_content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="The Excel file cannot exceed 20 MB.")
+    if not (excel_file.filename or "").lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(status_code=400, detail="Upload an Excel workbook in .xlsx or .xlsm format.")
+    try:
+        products = _read_batch_excel(excel_content)
+        return {
+            "status": "success",
+            "products": [
+                {"sno": product["sno"], "product_name": product["product_name"]}
+                for product in products
+            ],
+        }
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.post("/batches")
+async def create_batch_project(
+    excel_file: UploadFile = File(...),
+    images_zip: UploadFile = File(...),
+    settings: str | None = Form(None),
+    durations: str = Form("{}"),
+):
+    excel_content = await excel_file.read(20 * 1024 * 1024 + 1)
+    zip_content = await images_zip.read(MAX_ZIP_UPLOAD_SIZE + 1)
+    await excel_file.close()
+    await images_zip.close()
+    if len(excel_content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="The Excel file cannot exceed 20 MB.")
+    try:
+        settings_data = {
+            "video_style": "Modern",
+            "header_font_family": "Arial",
+            "header_text_size": 62,
+            "content_font_family": "Arial",
+            "content_text_size": 28,
+            "aspect_ratio": "16:9",
+            "video_resolution": "1080p",
+            "tone": "Professional",
+            "animation_color": "auto",
+            "background_music": True,
+            "background_music_filename": None,
+            "voiceover": True,
+        }
+        if settings:
+            legacy_settings = json.loads(settings)
+            if not isinstance(legacy_settings, dict):
+                raise ValueError("Video settings must be a JSON object.")
+            settings_data.update(legacy_settings)
+
+        durations_data = json.loads(durations)
+        if not isinstance(durations_data, dict):
+            raise ValueError("Product durations must be a JSON object keyed by Excel S.No.")
+
+        excel_name = (excel_file.filename or "").lower()
+        if not excel_name.endswith((".xlsx", ".xlsm")):
+            raise ValueError("Upload an Excel workbook in .xlsx or .xlsm format.")
+        if not (images_zip.filename or "").lower().endswith(".zip"):
+            raise ValueError("Upload product images as a .zip file.")
+
+        rows = _read_batch_excel(excel_content)
+        image_map = _extract_batch_zip(zip_content, {row["sno"] for row in rows})
+        products = []
+        for row in rows:
+            raw_duration = durations_data.get(row["sno"], 20)
+            if isinstance(raw_duration, bool):
+                raise ValueError(f"Video duration for '{row['product_name']}' must be a whole number between 5 and 240 seconds.")
+            try:
+                numeric_duration = float(raw_duration)
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"Video duration for '{row['product_name']}' must be a whole number between 5 and 240 seconds.") from error
+            if not numeric_duration.is_integer() or numeric_duration < 5 or numeric_duration > 240:
+                raise ValueError(f"Video duration for '{row['product_name']}' must be a whole number between 5 and 240 seconds.")
+
+            product_data = {
+                **settings_data,
+                "product_name": row["product_name"],
+                "description": row["description"],
+                "features": row["features"],
+                "target_audience": row["target_audience"],
+                "call_to_action": row["call_to_action"],
+                "video_duration_seconds": int(numeric_duration),
+                "image_urls": [],
+                "image_files": image_map[row["sno"]],
+            }
+            product = ProductInput.model_validate(product_data)
+            products.append({
+                "sno": row["sno"],
+                "product": product.model_dump(mode="json"),
+                "image_files": image_map[row["sno"]],
+            })
+
+        batch = create_batch(
+            name=Path(excel_file.filename or "Product batch").stem,
+            settings=settings_data,
+            products=products,
+        )
+        task = asyncio.create_task(_generate_batch_storyboards(batch["id"]))
+        _batch_tasks.add(task)
+        task.add_done_callback(_batch_tasks.discard)
+        return {
+            "status": "success",
+            "message": "Batch created. Product storyboards are generating independently.",
+            "batch": batch,
+        }
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    except Exception as error:
+        print("Batch creation error:", error)
+        raise HTTPException(status_code=500, detail="Could not create the batch project.")
+
+
+@app.get("/batches")
+def read_batch_projects():
+    return {"status": "success", "batches": list_batches()}
+
+
+@app.get("/batches/{batch_id}")
+def read_batch_project(batch_id: str):
+    batch = get_batch(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Batch project not found.")
+    return {"status": "success", "batch": batch}
+
+
+@app.post("/batches/{batch_id}/products/{product_id}/render")
+async def render_batch_product(
+    batch_id: str,
+    product_id: str,
+    request: ApprovedVideoRequest,
+):
+    item = get_batch_product(batch_id, product_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Product was not found in this batch.")
+    if item["status"] == "rendering":
+        raise HTTPException(status_code=409, detail="This product is already rendering.")
+    if not item["storyboard"]:
+        raise HTTPException(status_code=409, detail="This product's storyboard is not ready yet.")
+
+    try:
+        product = request.product
+        if product.product_name != item["product_name"]:
+            raise ValueError("The submitted product does not match this batch item.")
+        available_images = collect_product_images(product)
+        normalize_scene_durations(request.storyboard, product.video_duration_seconds)
+        validate_storyboard(
+            storyboard=request.storyboard,
+            requested_duration=product.video_duration_seconds,
+            available_images=available_images,
+            enforce_scene_pacing=True,
+            expected_aspect_ratio=product.aspect_ratio,
+        )
+        storyboard = request.storyboard.model_dump(mode="json")
+        update_batch_product(
+            batch_id, product_id,
+            status="rendering",
+            stage="Preparing approved storyboard",
+            progress=2,
+            token_usage=item.get("token_usage", {}),
+            storyboard=storyboard,
+            palette=request.palette,
+            error="",
+        )
+        task = asyncio.create_task(
+            _render_batch_product(
+                batch_id,
+                product_id,
+                product,
+                storyboard,
+                available_images,
+                request.palette,
+            )
+        )
+        _batch_tasks.add(task)
+        task.add_done_callback(_batch_tasks.discard)
+        return {
+            "status": "accepted",
+            "message": "This product is rendering independently.",
+            "product_id": product_id,
+        }
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
 @app.get("/style-palette")
 def get_style_palette(style: str = "Modern", tone: str = "Professional"):
     try:
@@ -362,7 +894,13 @@ def create_storyboard(
         _set_generation_progress(generation_id, 25, "Checking product images")
         images = collect_product_images(product)
         _set_generation_progress(generation_id, 30, "Generating storyboard")
-        storyboard = generate_scenes(product, images)
+
+        def update_storyboard_progress(percent: int, stage: str):
+            # Map storyboard's internal 8-100% onto the overall generation range.
+            overall = 30 + round(percent * 0.70)
+            _set_generation_progress(generation_id, overall, stage)
+
+        storyboard = generate_scenes(product, images, update_storyboard_progress)
         _set_generation_progress(
             generation_id,
             100,
@@ -410,6 +948,9 @@ async def _render_and_save_video(
     available_images: list[str],
     palette: dict[str, Any] | None = None,
     generation_id: str | None = None,
+    history_display_name: str | None = None,
+    token_usage_base: dict | None = None,
+    token_usage_ref: dict | None = None,
 ):
     unique_id = uuid.uuid4().hex
     selected_duration = float(product.video_duration_seconds)
@@ -499,10 +1040,13 @@ async def _render_and_save_video(
     history_input["image_files"] = available_images
     if palette is not None:
         history_input["palette"] = palette
+    current_usage = token_usage_ref if token_usage_ref is not None else (token_usage_base or {})
     history_entry = save_history_entry(
         product_data=history_input,
         video_filename=video_filename,
         storyboard=storyboard,
+        display_name=history_display_name,
+        token_usage=current_usage,
     )
     video_dimensions = get_video_dimensions(product.aspect_ratio, product.video_resolution)
     _set_generation_progress(
@@ -526,6 +1070,7 @@ async def _render_and_save_video(
         },
         "storyboard": storyboard,
         "history_id": history_entry["id"],
+        "token_usage": history_entry.get("token_usage", current_usage),
     }
 
 
@@ -543,18 +1088,18 @@ async def generate_video(
             f"{selected_duration:.0f}s | style={product.video_style!r} | tone={product.tone!r}"
         )
 
-        # 1. Resolve and validate all image references.
-        available_images = collect_product_images(product)
-
-        # 2. Gemini creates a style- and tone-aware storyboard at the selected duration.
-        print("Generating and validating storyboard...")
-        storyboard = _storyboard_dict(generate_scenes(product, available_images))
-        return await _render_and_save_video(
-            product,
-            storyboard,
-            available_images,
-            generation_id=generation_id,
-        )
+        # Track all Gemini usage across storyboard, animation and voiceover support.
+        with track_token_usage() as usage:
+            available_images = collect_product_images(product)
+            print("Generating and validating storyboard...")
+            storyboard = _storyboard_dict(generate_scenes(product, available_images))
+            return await _render_and_save_video(
+                product,
+                storyboard,
+                available_images,
+                generation_id=generation_id,
+                token_usage_ref=usage,
+            )
     except ValueError as error:
         _set_generation_progress(generation_id, 0, "Video generation failed", "failed", str(error))
         raise HTTPException(status_code=400, detail=str(error))
@@ -585,13 +1130,11 @@ async def generate_approved_video(
             expected_aspect_ratio=product.aspect_ratio,
         )
         storyboard = request.storyboard.model_dump(mode="json")
-        result = await _render_and_save_video(
-            product,
-            storyboard,
-            available_images,
-            palette=request.palette,
-            generation_id=generation_id,
-        )
+        with track_token_usage() as usage:
+            result = await _render_and_save_video(
+                product, storyboard, available_images, palette=request.palette,
+                generation_id=generation_id, token_usage_ref=usage,
+            )
         result["message"] = "Approved product video generated successfully!"
         return result
     except ValueError as error:
@@ -650,13 +1193,12 @@ async def create_edited_history_video(
             enforce_scene_pacing=True,
             expected_aspect_ratio=product.aspect_ratio,
         )
-        result = await _render_and_save_video(
-            product,
-            request.storyboard.model_dump(mode="json"),
-            available_images,
-            palette=request.palette,
-            generation_id=generation_id,
-        )
+        with track_token_usage() as usage:
+            result = await _render_and_save_video(
+                product, request.storyboard.model_dump(mode="json"), available_images,
+                palette=request.palette, generation_id=generation_id,
+                token_usage_ref=usage,
+            )
         result["message"] = "Edited video created successfully. The original video is still in History."
         return result
     except HTTPException as error:
@@ -729,6 +1271,8 @@ def custom_openapi():
     for upload_name, field_name in (
         ("Body_upload_images_upload_images_post", "files"),
         ("Body_upload_background_audio_upload_audio_post", "file"),
+        ("Body_create_batch_project_batches_post", "excel_file"),
+        ("Body_create_batch_project_batches_post", "images_zip"),
     ):
         form_schema = schemas.get(upload_name)
         properties = form_schema.get("properties", {}) if isinstance(form_schema, dict) else {}

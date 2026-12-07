@@ -1,9 +1,43 @@
 
 import os
+from contextvars import ContextVar
+from contextlib import contextmanager
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors
+
+
+_active_usage = ContextVar("gemini_token_usage", default=None)
+
+
+def _add_usage(response):
+    usage = _active_usage.get()
+    metadata = getattr(response, "usage_metadata", None)
+    if usage is None or metadata is None:
+        return
+    prompt = int(getattr(metadata, "prompt_token_count", 0) or 0)
+    output = int(getattr(metadata, "candidates_token_count", 0) or 0)
+    total = int(getattr(metadata, "total_token_count", 0) or (prompt + output))
+    usage["input_tokens"] += prompt
+    usage["output_tokens"] += output
+    usage["total_tokens"] += total
+    usage["api_calls"] += 1
+
+
+@contextmanager
+def track_token_usage(initial=None):
+    usage = {
+        "input_tokens": int((initial or {}).get("input_tokens", 0)),
+        "output_tokens": int((initial or {}).get("output_tokens", 0)),
+        "total_tokens": int((initial or {}).get("total_tokens", 0)),
+        "api_calls": int((initial or {}).get("api_calls", 0)),
+    }
+    token = _active_usage.set(usage)
+    try:
+        yield usage
+    finally:
+        _active_usage.reset(token)
 
 
 # Load environment variables from .env
@@ -67,6 +101,8 @@ def generate_content(prompt, response_mime_type=None):
                 contents=prompt,
                 config=config
             )
+
+            _add_usage(response)
 
             if not response.text:
                 raise RuntimeError(

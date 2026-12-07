@@ -470,12 +470,18 @@ def _enforce_final_cta(storyboard: Storyboard, product, available_images: list[s
     # Otherwise retain its chosen/reused image; do not change other scenes' image assignments.
 
 
-def generate_scenes(product, available_images: list[str]):
+def generate_scenes(product, available_images: list[str], progress_callback=None):
+    def report(percent, stage):
+        if progress_callback:
+            progress_callback(percent, stage)
+
+    report(8, "Preparing storyboard")
     requested_duration = float(product.video_duration_seconds)
     minimum_count, maximum_count, target_count = scene_count_bounds(requested_duration)
     prompt = build_storyboard_prompt(product, available_images, target_count)
     storyboard = None
     for attempt in range(3):
+        report(12 + attempt * 8, f"Generating storyboard (attempt {attempt + 1}/3)")
         response = generate_content(prompt, response_mime_type="application/json")
         storyboard = _parse_storyboard_response(response, product.aspect_ratio)
         if minimum_count <= len(storyboard.scenes) <= maximum_count:
@@ -494,6 +500,8 @@ def generate_scenes(product, available_images: list[str]):
             f"the generated storyboard had {actual_count} scenes."
         )
 
+    report(42, "Checking storyboard structure and scene timing")
+
     # Normalize Gemini's scene timings BEFORE validation. Otherwise a valid
     # storyboard with a small total-duration discrepancy (for example 116s
     # instead of 120s) is rejected before the automatic repair can run.
@@ -505,6 +513,7 @@ def generate_scenes(product, available_images: list[str]):
     )
 
     if product.voiceover:
+        report(54, "Checking narration")
         repair_report = repair_overlong_narrations(
             storyboard=storyboard,
             product=product,
@@ -513,6 +522,8 @@ def generate_scenes(product, available_images: list[str]):
         )
         if repair_report.get("repaired_scene_count", 0) > 0:
             print("Automatic narration repair:", repair_report)
+
+    report(64, "Validating product details and scene content")
 
     # Apply the exact CTA AFTER narration repair so it cannot be overwritten by a rewrite.
     _enforce_final_cta(storyboard, product, available_images)
@@ -549,11 +560,19 @@ def generate_scenes(product, available_images: list[str]):
     # Every video must contain at least two context-specific frame-by-frame
     # motion graphics. Only those two selected explanatory scenes are required;
     # the remaining scenes may stay image-led, text-led, or animation-free.
+    report(72, "Preparing scene animations")
+
+    def animation_progress(completed, total):
+        percent = 74 + round(24 * completed / max(1, total))
+        report(percent, f"Creating scene animations ({completed}/{total})")
+
     active_animation_scenes = generate_animation_plans(
         product,
         storyboard,
         available_images,
+        progress_callback=animation_progress,
     )
+    report(100, "Storyboard ready for review")
 
     print(
         f"Frame-by-frame motion graphics: "

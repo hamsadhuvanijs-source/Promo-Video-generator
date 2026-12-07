@@ -601,9 +601,22 @@ def _validate_plan_for_scene(
     ]
 
     if len(scene_specific) < rules["min_components"]:
-        raise ValueError(
-            "The components must come from this scene's own title, caption, "
-            "points or narration, not only from general product information."
+        # Some storyboard scenes describe a benefit or experience without
+        # repeating the physical feature names. Components are already checked
+        # against the supplied product/scene vocabulary above, so use those
+        # grounded product components instead of rejecting a useful drawing.
+        product_grounded = [
+            component for component in components
+            if _content_words(component) <= allowed_words
+        ]
+        if len(product_grounded) < rules["min_components"]:
+            raise ValueError(
+                "The illustration could not be grounded in the supplied "
+                "scene or product details."
+            )
+        print(
+            "Motion graphics: using product-grounded component names because "
+            "the scene text does not explicitly name enough components."
         )
 
     # Labels must identify different named components, not merely repeat
@@ -1213,6 +1226,170 @@ def _select_filler_scenes(
 # Generation
 # ---------------------------------------------------------------------------
 
+
+def _fallback_component_labels(scene, product_data: dict, allowed_words: set[str],
+                               scene_words: set[str]) -> list[str]:
+    """Choose two short, source-grounded feature/component labels."""
+    candidates = []
+
+    def add(value, priority=0):
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                add(item, priority)
+            return
+        if not isinstance(value, str):
+            return
+        value = re.sub(r"\s+", " ", value).strip(" .,:;|-")
+        if not value:
+            return
+        words = _content_words(value)
+        if not words or not words <= allowed_words:
+            return
+        if all(word in GENERIC_LABELS or word.isdigit() for word in words):
+            return
+        parts = value.split()
+        while len(" ".join(parts)) > 32 and len(parts) > 1:
+            parts.pop()
+        value = " ".join(parts)
+        if value and value.lower() not in {item[0].lower() for item in candidates}:
+            overlap = len(_content_words(value) & scene_words)
+            candidates.append((value, overlap, priority))
+
+    # Prefer the actual feature list, then scene bullet points, then supporting
+    # prose. This avoids turning generic phrases such as "better experience"
+    # into pretend hardware components when the Excel/product data has features.
+    add(product_data.get("features") or [], priority=0)
+    add(getattr(scene, "points", []) or [], priority=1)
+    add(getattr(scene, "caption", ""), priority=2)
+    add(getattr(scene, "title", ""), priority=2)
+    narration = str(getattr(scene, "narration", "") or "")
+    add(re.split(r"[.!?;]\s+", narration), priority=3)
+    add(product_data.get("description", ""), priority=4)
+
+    candidates.sort(key=lambda item: (item[2], -item[1], len(item[0])))
+    labels = []
+    for label, _, _ in candidates:
+        label_words = _content_words(label)
+        if any(label_words & _content_words(existing) for existing in labels):
+            continue
+        labels.append(label)
+        if len(labels) == 2:
+            break
+
+    if len(labels) < 2:
+        for word in sorted(allowed_words & (scene_words or allowed_words)):
+            if word in STOPWORDS or word in GENERIC_LABELS or word.isdigit():
+                continue
+            if any(word in _content_words(existing) for existing in labels):
+                continue
+            labels.append(word.capitalize())
+            if len(labels) == 2:
+                break
+
+    if len(labels) < 2:
+        for word in sorted(allowed_words):
+            if word in STOPWORDS or word in GENERIC_LABELS or word.isdigit():
+                continue
+            if any(word in _content_words(existing) for existing in labels):
+                continue
+            labels.append(word.capitalize())
+            if len(labels) == 2:
+                break
+
+    return labels[:2]
+
+
+def _build_fallback_large_plan(scene, product, product_data: dict, area: dict,
+                               scene_index: int, allowed_words: set[str],
+                               scene_words: set[str]) -> MotionGraphicsPlan:
+    """Create a deterministic product-grounded drawing if Gemini cannot."""
+    labels = _fallback_component_labels(
+        scene, product_data, allowed_words, scene_words
+    )
+    if len(labels) < 2:
+        raise ValueError("Not enough source-grounded product terms for fallback drawing.")
+
+    flip = bool(scene_index % 2)
+    left_x, right_x = ((0.57, 0.04) if flip else (0.04, 0.57))
+    left_label, right_label = ((labels[1], labels[0]) if flip else tuple(labels))
+    static = [
+        {"id": "fallback-card-a", "kind": "rounded_rect",
+         "bounds": {"x": left_x, "y": 0.25, "width": 0.39, "height": 0.50},
+         "fill_role": "surface", "stroke_role": "accent",
+         "stroke_width": 0.004, "corner_radius": 0.025, "appear_at": 0.0},
+        {"id": "fallback-card-b", "kind": "rounded_rect",
+         "bounds": {"x": right_x, "y": 0.25, "width": 0.39, "height": 0.50},
+         "fill_role": "surface_alt", "stroke_role": "accent",
+         "stroke_width": 0.004, "corner_radius": 0.025, "appear_at": 0.15},
+        {"id": "fallback-icon-a", "kind": "ellipse",
+         "bounds": {"x": left_x + 0.145, "y": 0.34, "width": 0.10, "height": 0.10},
+         "fill_role": "highlight", "stroke_role": "accent",
+         "stroke_width": 0.003, "appear_at": 0.25},
+        {"id": "fallback-icon-b", "kind": "ellipse",
+         "bounds": {"x": right_x + 0.145, "y": 0.34, "width": 0.10, "height": 0.10},
+         "fill_role": "highlight", "stroke_role": "accent",
+         "stroke_width": 0.003, "appear_at": 0.35},
+        {"id": "fallback-detail-a", "kind": "rounded_rect",
+         "bounds": {"x": left_x + 0.115, "y": 0.48, "width": 0.16, "height": 0.025},
+         "fill_role": "accent", "stroke_role": "accent",
+         "stroke_width": 0.001, "appear_at": 0.4},
+        {"id": "fallback-detail-b", "kind": "rounded_rect",
+         "bounds": {"x": right_x + 0.115, "y": 0.48, "width": 0.16, "height": 0.025},
+         "fill_role": "accent", "stroke_role": "accent",
+         "stroke_width": 0.001, "appear_at": 0.45},
+        {"id": "fallback-link", "kind": "line",
+         "points": [{"x": 0.43, "y": 0.50}, {"x": 0.57, "y": 0.50}],
+         "stroke_role": "muted", "stroke_width": 0.006, "appear_at": 0.5},
+        {"id": "fallback-arrow", "kind": "polyline",
+         "points": [{"x": 0.545, "y": 0.475}, {"x": 0.57, "y": 0.50},
+                    {"x": 0.545, "y": 0.525}],
+         "stroke_role": "accent", "stroke_width": 0.006, "appear_at": 0.55},
+        {"id": "fallback-label-a", "kind": "text",
+         "bounds": {"x": left_x + 0.025, "y": 0.59, "width": 0.34, "height": 0.09},
+         "text": left_label, "stroke_role": "text", "font_size": 0.022,
+         "bold": True, "align": "center", "appear_at": 0.65},
+        {"id": "fallback-label-b", "kind": "text",
+         "bounds": {"x": right_x + 0.025, "y": 0.59, "width": 0.34, "height": 0.09},
+         "text": right_label, "stroke_role": "text", "font_size": 0.022,
+         "bold": True, "align": "center", "appear_at": 0.75},
+    ]
+
+    start_x, end_x = (0.555, 0.435) if flip else (0.435, 0.555)
+    frames = []
+    for time_value in (0.0, 0.25, 0.5, 0.75, 1.0):
+        packet_x = start_x + (end_x - start_x) * time_value
+        frames.append({
+            "time": time_value,
+            "elements": [{
+                "id": "fallback-signal", "kind": "ellipse",
+                "bounds": {"x": packet_x, "y": 0.482, "width": 0.036, "height": 0.036},
+                "fill_role": "highlight", "stroke_role": "accent",
+                "stroke_width": 0.002, "opacity": 255,
+            }],
+        })
+
+    raw = {
+        "enabled": True,
+        "reason": "Automatically recovered using the supplied product details.",
+        "concept": {
+            "subject": str(product_data.get("product_name") or getattr(scene, "title", "Product")),
+            "components": [left_label, right_label],
+            "action": f"{left_label} connects with {right_label}",
+            "outcome": "The supplied product features are shown in a clear visual relationship.",
+        },
+        "static_elements": static,
+        "frames": frames,
+    }
+    return _validate_plan_for_scene(
+        raw,
+        min(float(getattr(scene, "duration_seconds", 1) or 1), 30.0),
+        area=area,
+        mode="large",
+        allowed_words=allowed_words,
+        scene_words=scene_words,
+    )
+
+
 def _generate_scene_plan(
     scene_index: int,
     scene,
@@ -1344,6 +1521,7 @@ def generate_animation_plans(
     product,
     storyboard,
     available_images: list[str],
+    progress_callback=None,
 ) -> int:
     """Generate and attach validated motion-graphic plans.
 
@@ -1413,13 +1591,41 @@ def generate_animation_plans(
         )
 
         if plan is None or not plan.enabled:
-            raise RuntimeError(
-                "Could not generate the required context-specific "
-                f"illustration. Scene {index + 1} failed after "
-                f"{GEMINI_ATTEMPTS} attempts. Last validation error: {error}"
+            # Recover locally from the supplied product/scene data instead of
+            # failing the entire storyboard because Gemini's drawing failed.
+            allowed = _product_words(product_data) | set(_words(_scene_summary(scene)))
+            scene_words = _content_words(_scene_summary(scene))
+            print(
+                f"Motion graphics for scene {index + 1} did not validate "
+                f"after {GEMINI_ATTEMPTS} attempts; using automatic recovery. "
+                f"Last model validation issue: {error}"
             )
+            plan = _build_fallback_large_plan(
+                scene=scene,
+                product=product,
+                product_data=product_data,
+                area=area,
+                scene_index=index,
+                allowed_words=allowed,
+                scene_words=scene_words,
+            )
+            signature = _plan_visual_signature(plan)
+            if signature in used_signatures:
+                plan = _build_fallback_large_plan(
+                    scene=scene,
+                    product=product,
+                    product_data=product_data,
+                    area=area,
+                    scene_index=index + len(scenes),
+                    allowed_words=allowed,
+                    scene_words=scene_words,
+                )
+                signature = _plan_visual_signature(plan)
+            used_signatures.add(signature)
 
         plans[index] = plan
+        if progress_callback:
+            progress_callback(len(plans), len(large_indices))
 
     # 2. Small fillers beside product images: optional extras.
     candidate_indices = [

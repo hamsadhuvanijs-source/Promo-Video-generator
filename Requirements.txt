@@ -10,3 +10,4 @@ edge-tts
 google-genai
 proglog
 numpy
+openpyxl
