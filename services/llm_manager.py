@@ -11,27 +11,79 @@ from google.genai import errors
 _active_usage = ContextVar("gemini_token_usage", default=None)
 
 
+INPUT_USD_PER_MILLION = 0.30
+OUTPUT_USD_PER_MILLION = 2.50
+
+
 def _add_usage(response):
     usage = _active_usage.get()
     metadata = getattr(response, "usage_metadata", None)
-    if usage is None or metadata is None:
+    if usage is None:
         return
+    if metadata is None:
+        usage["unreported_responses"] = int(usage.get("unreported_responses", 0)) + 1
+        return
+
     prompt = int(getattr(metadata, "prompt_token_count", 0) or 0)
-    output = int(getattr(metadata, "candidates_token_count", 0) or 0)
-    total = int(getattr(metadata, "total_token_count", 0) or (prompt + output))
+    candidates = int(getattr(metadata, "candidates_token_count", 0) or 0)
+    thinking = int(getattr(metadata, "thoughts_token_count", 0) or 0)
+    # Gemini reports thinking separately on supported models. Thinking tokens
+    # are output-billed, so include them in the output-token cost.
+    output = candidates + thinking
+    total_reported = int(getattr(metadata, "total_token_count", 0) or 0)
+    total = total_reported or (prompt + output)
+
     usage["input_tokens"] += prompt
     usage["output_tokens"] += output
+    usage["thinking_tokens"] += thinking
     usage["total_tokens"] += total
-    usage["api_calls"] += 1
+    usage["input_cost_usd"] += prompt * INPUT_USD_PER_MILLION / 1_000_000
+    usage["output_cost_usd"] += output * OUTPUT_USD_PER_MILLION / 1_000_000
+    usage["total_cost_usd"] = usage["input_cost_usd"] + usage["output_cost_usd"]
+    usage["usage_records"] += 1
+
+
+def calculate_usage_cost(usage):
+    usage = dict(usage or {})
+    input_tokens = int(usage.get("input_tokens", 0) or 0)
+    output_tokens = int(usage.get("output_tokens", 0) or 0)
+    input_cost = input_tokens * INPUT_USD_PER_MILLION / 1_000_000
+    output_cost = output_tokens * OUTPUT_USD_PER_MILLION / 1_000_000
+    usage.update({
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "thinking_tokens": int(usage.get("thinking_tokens", 0) or 0),
+        "total_tokens": int(usage.get("total_tokens", input_tokens + output_tokens) or 0),
+        "input_cost_usd": round(input_cost, 10),
+        "output_cost_usd": round(output_cost, 10),
+        "total_cost_usd": round(input_cost + output_cost, 10),
+        "model": MODEL_NAME,
+        "pricing_tier": "standard_paid",
+        "input_rate_usd_per_million": INPUT_USD_PER_MILLION,
+        "output_rate_usd_per_million": OUTPUT_USD_PER_MILLION,
+        "usage_records": int(usage.get("usage_records", 0) or 0),
+        "unreported_responses": int(usage.get("unreported_responses", 0) or 0),
+    })
+    return usage
 
 
 @contextmanager
 def track_token_usage(initial=None):
+    seed = calculate_usage_cost(initial or {})
     usage = {
-        "input_tokens": int((initial or {}).get("input_tokens", 0)),
-        "output_tokens": int((initial or {}).get("output_tokens", 0)),
-        "total_tokens": int((initial or {}).get("total_tokens", 0)),
-        "api_calls": int((initial or {}).get("api_calls", 0)),
+        "input_tokens": seed["input_tokens"],
+        "output_tokens": seed["output_tokens"],
+        "thinking_tokens": seed["thinking_tokens"],
+        "total_tokens": seed["total_tokens"],
+        "input_cost_usd": seed["input_cost_usd"],
+        "output_cost_usd": seed["output_cost_usd"],
+        "total_cost_usd": seed["total_cost_usd"],
+        "usage_records": seed["usage_records"],
+        "unreported_responses": seed["unreported_responses"],
+        "model": seed["model"],
+        "pricing_tier": seed["pricing_tier"],
+        "input_rate_usd_per_million": seed["input_rate_usd_per_million"],
+        "output_rate_usd_per_million": seed["output_rate_usd_per_million"],
     }
     token = _active_usage.set(usage)
     try:
@@ -60,10 +112,9 @@ API_KEYS = [
 
 
 # Gemini model configuration
-MODEL_NAME = os.getenv(
-    "GEMINI_MODEL",
-    "gemini-2.5-flash"
-)
+# This project is priced and configured for Gemini 3.5 Flash-Lite Standard.
+# Deliberately do not let an old GEMINI_MODEL value silently select another model.
+MODEL_NAME = "gemini-3.5-flash-lite"
 
 
 def generate_content(prompt, response_mime_type=None):

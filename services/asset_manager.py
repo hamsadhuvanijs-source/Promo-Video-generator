@@ -2,7 +2,9 @@
 from pathlib import Path
 from io import BytesIO
 from uuid import uuid4
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
+import ipaddress
+import socket
 
 import requests
 
@@ -74,32 +76,59 @@ def save_uploaded_image(file_content: bytes):
     return validate_and_save_image(file_content)
 
 
-# 2. Download images from URLs
-def download_image(image_url: str):
-
-    parsed_url = urlparse(image_url)
-
-    if parsed_url.scheme not in ["http", "https"]:
-        raise ValueError("Only HTTP and HTTPS image URLs are allowed")
-
+def _validate_public_image_url(image_url: str) -> str:
+    parsed = urlparse(str(image_url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Only public HTTP and HTTPS image URLs are allowed")
+    if parsed.username or parsed.password:
+        raise ValueError("Image URLs containing credentials are not allowed")
+    host = parsed.hostname.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("Local image URLs are not allowed")
     try:
-        with requests.get(
-            image_url,
-            timeout=15,
-            stream=True
-        ) as response:
+        addresses = {ipaddress.ip_address(host)}
+    except ValueError:
+        try:
+            addresses = {
+                ipaddress.ip_address(item[4][0])
+                for item in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+            }
+        except OSError as error:
+            raise ValueError("Image host could not be resolved") from error
+    if not addresses or any(
+        address.is_private or address.is_loopback or address.is_link_local
+        or address.is_multicast or address.is_reserved or address.is_unspecified
+        for address in addresses
+    ):
+        raise ValueError("Private or local image URLs are not allowed")
+    return str(image_url).strip()
 
-            response.raise_for_status()
 
-            content = response.raw.read(MAX_IMAGE_SIZE + 1)
-
-        if len(content) > MAX_IMAGE_SIZE:
-            raise ValueError("Image size cannot exceed 10 MB")
-
-        return validate_and_save_image(content)
-
-    except requests.RequestException:
-        raise ValueError("Could not download image from the URL")
+# 2. Download images from public URLs, validating every redirect target.
+def download_image(image_url: str):
+    current = _validate_public_image_url(image_url)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; ProductVideoImageFetcher/1.0)"}
+    try:
+        for _ in range(5):
+            current = _validate_public_image_url(current)
+            with requests.get(current, headers=headers, timeout=(5, 15), stream=True, allow_redirects=False) as response:
+                if response.is_redirect or response.is_permanent_redirect:
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise ValueError("Image server returned an invalid redirect")
+                    current = urljoin(current, location)
+                    continue
+                response.raise_for_status()
+                content_type = (response.headers.get("Content-Type") or "").lower()
+                if content_type and not content_type.startswith("image/") and "octet-stream" not in content_type:
+                    raise ValueError("The URL did not return an image")
+                content = response.raw.read(MAX_IMAGE_SIZE + 1, decode_content=True)
+                if len(content) > MAX_IMAGE_SIZE:
+                    raise ValueError("Image size cannot exceed 10 MB")
+                return validate_and_save_image(content)
+        raise ValueError("Image URL redirected too many times")
+    except requests.RequestException as error:
+        raise ValueError("Could not download image from the URL") from error
 
 
 # 3. Prepare images for video

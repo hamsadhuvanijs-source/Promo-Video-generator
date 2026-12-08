@@ -25,8 +25,15 @@ class ProductInput(BaseModel):
 
     # Basic product information
     product_name: str
-    description: str
-    features: list[str]
+    description: str = ""
+    features: list[str] = Field(default_factory=list)
+    product_url: Optional[str] = None
+    research_sources: list[dict] = Field(default_factory=list)
+    research_warnings: list[str] = Field(default_factory=list)
+    validated_claims: list[dict] = Field(default_factory=list)
+    content_validation: dict = Field(default_factory=dict)
+    scraped_image_urls: list[HttpUrl] = Field(default_factory=list)
+    image_research_sources: list[dict] = Field(default_factory=list)
 
     # Optional information
     target_audience: Optional[str] = None
@@ -50,7 +57,7 @@ class ProductInput(BaseModel):
     tone: str = "Professional"
     # "auto" follows the generated video palette; otherwise use a user-selected hex colour.
     animation_color: str = Field(default="auto", pattern=r"^(auto|#[0-9A-Fa-f]{6})$")
-    call_to_action: str
+    call_to_action: str = "Discover more"
 
     # Product images
     image_urls: list[HttpUrl] = Field(default_factory=list)
@@ -87,12 +94,26 @@ class ProductInput(BaseModel):
     def strip_required_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("product_name", "description")
+    @field_validator("product_name")
     @classmethod
-    def reject_empty_required_text(cls, value: str) -> str:
+    def reject_empty_product_name(cls, value: str) -> str:
         if not value:
-            raise ValueError("This field cannot be empty.")
+            raise ValueError("Product name cannot be empty.")
         return value
+
+    @field_validator("product_url")
+    @classmethod
+    def clean_product_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def require_description_or_url(self):
+        if not self.description and not self.product_url:
+            raise ValueError("Provide a product description or a product URL.")
+        return self
 
     @field_validator("features")
     @classmethod

@@ -810,6 +810,19 @@ type BatchPreviewProduct = { sno: string; product_name: string };
 type ProductInput = {
   legacy?: boolean;
   product_name?: string;
+  product_url?: string | null;
+  research_sources?: { name: string; url: string }[];
+  research_warnings?: string[];
+  validated_claims?: { text: string; source?: { name?: string; url?: string }; status?: string }[];
+  content_validation?: {
+    accepted_claim_count?: number;
+    conflicting_claim_count?: number;
+    rejected_source_count?: number;
+    manual_content_present?: boolean;
+    method?: string;
+    limitation?: string;
+  };
+  image_research_sources?: { url?: string; title?: string; page_url?: string }[];
   description?: string;
   features?: string[];
   target_audience?: string | null;
@@ -1098,7 +1111,11 @@ type HistoryEntry = {
   aspect_ratio: string;
   input_data: ProductInput;
   storyboard?: Storyboard | null;
-  token_usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number; api_calls?: number };
+  token_usage?: {
+    input_tokens?: number; output_tokens?: number; thinking_tokens?: number; total_tokens?: number;
+    input_cost_usd?: number; output_cost_usd?: number; total_cost_usd?: number; model?: string;
+    pricing_tier?: string; usage_records?: number; unreported_responses?: number;
+  };
 };
 
 async function readApiError(response: Response, fallback: string) {
@@ -1122,6 +1139,8 @@ export default function Home() {
   const [features, setFeatures] = useState("");
   const [targetAudience, setTargetAudience] = useState("");
   const [callToAction, setCallToAction] = useState("");
+  const [productUrl, setProductUrl] = useState("");
+  const [draftTokenUsage, setDraftTokenUsage] = useState<HistoryEntry["token_usage"]>({});
 
   const [progressStage, setProgressStage] = useState("");
   const [progressStatus, setProgressStatus] = useState<"idle" | "loading" | "completed">("idle");
@@ -1344,6 +1363,8 @@ export default function Home() {
     setFeatures("");
     setTargetAudience("");
     setCallToAction("");
+    setProductUrl("");
+    setDraftTokenUsage({});
     setDuration(20);
     setStyle("Modern");
     setHeaderFontFamily("Arial");
@@ -1593,8 +1614,8 @@ export default function Home() {
   async function continueToVideoSettings() {
     setError("");
     if (creationMode === "single") {
-      if (!productName.trim() || !description.trim()) {
-        setError("Please enter the product name and description.");
+      if (!productName.trim() || (!description.trim() && !productUrl.trim())) {
+        setError("Please enter the product name and either a description or product URL.");
         return;
       }
       setFormStep(2);
@@ -1799,8 +1820,8 @@ export default function Home() {
     setProgressStatus("idle");
     setProgressStage("");
 
-    if (!productName.trim() || !description.trim()) {
-      setError("Please enter the product name and description.");
+    if (!productName.trim() || (!description.trim() && !productUrl.trim())) {
+      setError("Please enter the product name and either a description or product URL.");
       return;
     }
     if (!Number.isFinite(duration) || duration < 5 || duration > 240) {
@@ -1856,6 +1877,7 @@ export default function Home() {
       setProgressStage("Preparing product information...");
       const productData: ProductInput = {
         product_name: productName.trim(),
+        product_url: productUrl.trim() || null,
         description: description.trim(),
         features: features.split("\n").map((feature) => feature.trim()).filter(Boolean),
         target_audience: targetAudience.trim() || null,
@@ -1885,7 +1907,9 @@ export default function Home() {
       });
       if (!storyboardResponse.ok) throw new Error(await readApiError(storyboardResponse, "Storyboard generation failed."));
       const storyboardResult = await storyboardResponse.json();
-      setDraftProduct(productData);
+      const resolvedProduct = (storyboardResult.product || productData) as ProductInput;
+      setDraftProduct(resolvedProduct);
+      setDraftTokenUsage(storyboardResult.token_usage || {});
       setStoryboard(storyboardResult.storyboard as Storyboard);
       setManualNarration({});
       setPhase("review");
@@ -1988,7 +2012,12 @@ export default function Home() {
       const endpoint = editedEntryId
         ? `/history/${encodeURIComponent(editedEntryId)}/edit`
         : "/generate-approved-video";
-      const requestBody = { product: draftProduct, storyboard, palette };
+      const requestBody = {
+        product: draftProduct,
+        storyboard,
+        palette,
+        ...(editedEntryId ? {} : { token_usage: draftTokenUsage || {} }),
+      };
       const response = await fetch(`${API_URL}${endpoint}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Generation-ID": requestId },
@@ -2080,6 +2109,34 @@ export default function Home() {
         <div className="saved-input-long"><span>Description</span><p>{input.description || "Not recorded"}</p></div>
         <div className="saved-input-long"><span>Features</span><p>{input.features?.length ? input.features.join(" · ") : "None specified"}</p></div>
         <div className="saved-input-long"><span>Call to action</span><p>{input.call_to_action || "Not specified"}</p></div>
+        {input.product_url && <div className="saved-input-long"><span>Submitted product URL</span><p><a href={input.product_url} target="_blank" rel="noreferrer">{input.product_url}</a></p></div>}
+        {(input.content_validation || input.research_sources?.length || input.research_warnings?.length) && (
+          <section className="token-usage-panel product-validation-details">
+            <h3>Product information checks</h3>
+            <p className="edit-copy-note">
+              {input.content_validation?.accepted_claim_count ?? 0} source-supported claims accepted.
+              {input.content_validation?.conflicting_claim_count
+                ? ` ${input.content_validation.conflicting_claim_count} conflicting claims excluded.`
+                : " No numeric conflicts detected."}
+              {input.content_validation?.rejected_source_count
+                ? ` ${input.content_validation.rejected_source_count} mismatched source(s) rejected.`
+                : ""}
+            </p>
+            {input.content_validation?.limitation && <p className="edit-copy-note">{input.content_validation.limitation}</p>}
+            {!!input.research_sources?.length && (
+              <div className="saved-input-long"><strong>Research sources</strong>
+                {input.research_sources.map((source, index) => (
+                  <p key={`${source.url}-${index}`}><a href={source.url} target="_blank" rel="noreferrer">{source.name || source.url}</a></p>
+                ))}
+              </div>
+            )}
+            {!!input.research_warnings?.length && (
+              <div className="saved-input-long"><strong>Validation warnings</strong>
+                {input.research_warnings.map((warning, index) => <p key={index}>{warning}</p>)}
+              </div>
+            )}
+          </section>
+        )}
         <div className="saved-input-long"><span>Image files</span><p>{input.image_files?.join(", ") || "No image filenames recorded"}</p></div>
         {input.background_music_filename && (
           <div className="saved-input-long"><span>Custom background audio</span><p>{input.background_music_filename}</p></div>
@@ -2112,6 +2169,7 @@ export default function Home() {
     setGenerationId(null);
     setDraftProduct(null);
     setStoryboard(null);
+    setDraftTokenUsage({});
   }
 
   return (
@@ -2272,14 +2330,23 @@ export default function Home() {
               )}
               <section className="token-usage-panel">
                 <h3>Token usage</h3>
-                {selectedEntry.token_usage && (selectedEntry.token_usage.total_tokens || selectedEntry.token_usage.api_calls) ? (
-                  <div className="token-usage-grid">
-                    <div><span>Input tokens</span><strong>{Number(selectedEntry.token_usage.input_tokens || 0).toLocaleString()}</strong></div>
-                    <div><span>Output tokens</span><strong>{Number(selectedEntry.token_usage.output_tokens || 0).toLocaleString()}</strong></div>
-                    <div><span>Total tokens</span><strong>{Number(selectedEntry.token_usage.total_tokens || 0).toLocaleString()}</strong></div>
-                    <div><span>Gemini API calls</span><strong>{Number(selectedEntry.token_usage.api_calls || 0).toLocaleString()}</strong></div>
-                  </div>
-                ) : <p className="edit-copy-note">Token usage was not recorded for this video.</p>}
+                {selectedEntry.token_usage && (selectedEntry.token_usage.total_tokens || selectedEntry.token_usage.total_cost_usd !== undefined) ? (
+                  <>
+                    <div className="token-usage-grid">
+                      <div><span>Input tokens</span><strong>{Number(selectedEntry.token_usage.input_tokens || 0).toLocaleString()}</strong></div>
+                      <div><span>Output tokens (incl. thinking)</span><strong>{Number(selectedEntry.token_usage.output_tokens || 0).toLocaleString()}</strong></div>
+                      <div><span>Total tokens</span><strong>{Number(selectedEntry.token_usage.total_tokens || 0).toLocaleString()}</strong></div>
+                      <div><span>Estimated total cost (USD)</span><strong>${Number(selectedEntry.token_usage.total_cost_usd || 0).toFixed(8)}</strong></div>
+                    </div>
+                    <p className="edit-copy-note">
+                      {selectedEntry.token_usage.model || "Gemini 3.5 Flash-Lite"} · Standard paid rates:
+                      input $0.30 / 1M tokens, output $2.50 / 1M tokens. Thinking tokens are included in output cost.
+                      {Number(selectedEntry.token_usage.unreported_responses || 0) > 0
+                        ? ` ${selectedEntry.token_usage.unreported_responses} successful response(s) had no usage metadata, so this is a partial cost.`
+                        : ""}
+                    </p>
+                  </>
+                ) : <p className="edit-copy-note">Token usage metadata was not returned by Gemini for this video, so its cost cannot be calculated accurately.</p>}
               </section>
               {renderInputDetails(selectedEntry)}
             </section>
@@ -2331,6 +2398,7 @@ export default function Home() {
                 ? "Make frame changes and render a revised copy. Saved images and storyboard are reused; the MP4 must be encoded again because its scenes and transitions are combined. Your existing video will remain in History."
                 : "Click a frame to enlarge it, then double-click text to edit it in place. Choose an image or update narration below."}</p>
             </div>
+
 
             <section className="form-panel review-palette-panel">
               <div className="form-panel-heading"><span>✦</span><h2>Video color palette</h2></div>
@@ -2414,7 +2482,7 @@ export default function Home() {
             </section>
 
             <section className="review-image-library">
-              <strong>Uploaded images</strong>
+              <strong>Product images (uploaded and automatically found)</strong>
               <div>
                 {(draftProduct.image_files || []).map((filename, index) => (
                   <figure key={filename}>
@@ -2738,8 +2806,17 @@ export default function Home() {
                 <label>Product name <b>*</b></label>
                 <input value={productName} onChange={(event) => setProductName(event.target.value)} placeholder="e.g. Wireless Headphones" />
 
-                <label>Description <b>*</b></label>
-                <textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe your product and what makes it useful..." rows={4} />
+                <label>Product website URL</label>
+                <input
+                  type="url"
+                  value={productUrl}
+                  onChange={(event) => setProductUrl(event.target.value)}
+                  placeholder="https://example.com/products/..."
+                />
+                <p className="form-help">We first try this page for product details. If it cannot be read, the system quietly searches other public sources. Website access restrictions are not bypassed.</p>
+
+                <label>Description {!productUrl.trim() && <b>*</b>}</label>
+                <textarea value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Optional when a product URL is provided. You can also add your own description..." rows={4} />
 
                 <label>Product features</label>
                 <textarea value={features} onChange={(event) => setFeatures(event.target.value)} placeholder={"Enter one feature per line:\nNoise cancellation\nLong battery life\nBluetooth connectivity"} rows={4} />

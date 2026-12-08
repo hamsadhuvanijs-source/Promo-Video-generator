@@ -6,6 +6,7 @@ import re
 import uuid
 import time
 import io
+import hashlib
 import zipfile
 from threading import Lock
 
@@ -21,8 +22,10 @@ from models.product import ProductInput
 from models.storyboard import Storyboard, Scene
 from services.asset_manager import IMAGE_DIR, save_uploaded_image, download_image, process_image
 from services.audio_generator import generate_voiceover, mix_audio_tracks
-from services.llm_manager import track_token_usage
+from services.llm_manager import track_token_usage, calculate_usage_cost
 from services.scene_generator import generate_scenes, normalize_scene_durations
+from services.product_research import research_product
+from services.product_validation import validate_product_research
 from services.storyboard_validator import validate_storyboard
 from services.video_renderer import get_video_dimensions, render_video, create_scene_clip, create_scene_motion_overlay, resolve_palette, resolve_style
 from services.history_manager import get_history, get_history_entry, rename_history_entry, save_history_entry
@@ -52,6 +55,7 @@ class ApprovedVideoRequest(BaseModel):
     product: ProductInput
     storyboard: Storyboard
     palette: dict[str, Any]
+    token_usage: dict[str, Any] = Field(default_factory=dict)
 
 
 class EditHistoryVideoRequest(BaseModel):
@@ -170,17 +174,76 @@ def prepare_product_image(filename: str, aspect_ratio: str = "16:9", fit_mode: s
         raise HTTPException(status_code=400, detail=str(error))
 
 
+def _image_dhash(image) -> int:
+    """Compact perceptual hash used to identify resized/recompressed duplicates."""
+    from PIL import ImageOps
+    gray = ImageOps.grayscale(image).resize((9, 8))
+    pixels = list(gray.getdata())
+    value = 0
+    for row in range(8):
+        for col in range(8):
+            left = pixels[row * 9 + col]
+            right = pixels[row * 9 + col + 1]
+            value = (value << 1) | int(left > right)
+    return value
+
+
+def _hamming_distance(left: int, right: int) -> int:
+    return (left ^ right).bit_count()
+
+
 def collect_product_images(product: ProductInput) -> list[str]:
-    """Resolve image URLs and validate every local image before generation."""
-    from PIL import Image
+    """Resolve user images and conservatively filter scraped images for quality and duplicates."""
+    from PIL import Image, ImageFilter, ImageStat
 
     available_images = list(product.image_files or [])
+    # Explicitly supplied image URLs retain strict behaviour for backwards compatibility.
     for image_url in product.image_urls or []:
         result = download_image(str(image_url))
         filename = result.get("filename") if isinstance(result, dict) else None
         if not filename:
             raise ValueError("The downloaded product image has no valid filename.")
         available_images.append(filename)
+
+    # Publicly discovered images are optional. Reject tiny/low-detail images and
+    # both byte-identical and visually near-identical copies before adding them.
+    seen_hashes: set[str] = set()
+    seen_visual_hashes: list[int] = []
+    for image_url in (product.scraped_image_urls or [])[:20]:
+        filename = None
+        try:
+            result = download_image(str(image_url))
+            filename = result.get("filename") if isinstance(result, dict) else None
+            if not filename:
+                continue
+            image_path = IMAGE_DIR / filename
+            raw = image_path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest in seen_hashes:
+                image_path.unlink(missing_ok=True)
+                continue
+            with Image.open(image_path) as candidate:
+                candidate = candidate.convert("RGB")
+                width, height = candidate.size
+                if min(width, height) < 240 or width * height < 100_000:
+                    image_path.unlink(missing_ok=True)
+                    continue
+                # Very low edge detail commonly indicates a tiny/blurred thumbnail.
+                edge_stats = ImageStat.Stat(candidate.filter(ImageFilter.FIND_EDGES).convert("L"))
+                if edge_stats.stddev[0] < 3.0:
+                    image_path.unlink(missing_ok=True)
+                    continue
+                visual_hash = _image_dhash(candidate)
+            if any(_hamming_distance(visual_hash, prior) <= 5 for prior in seen_visual_hashes):
+                image_path.unlink(missing_ok=True)
+                continue
+            seen_hashes.add(digest)
+            seen_visual_hashes.append(visual_hash)
+            available_images.append(filename)
+        except Exception as error:
+            if filename:
+                (IMAGE_DIR / filename).unlink(missing_ok=True)
+            print(f"Skipping unavailable or unsuitable scraped product image: {str(error)[:180]}")
 
     # Preserve upload order while avoiding repeated references to the same file.
     available_images = list(dict.fromkeys(available_images))
@@ -884,6 +947,54 @@ def preview_scene(request: ScenePreviewRequest):
             clip.close()
 
 
+def _research_and_enrich_product(product: ProductInput) -> ProductInput:
+    """Research, validate product claims, and discover images before storyboard creation."""
+    if not product.product_url:
+        # Manual product details remain valid user-provided input. Do not pretend
+        # they were externally verified.
+        if not product.description.strip() and not product.features:
+            raise ValueError("No product details were supplied. Add a description/features or provide a product URL.")
+        data = product.model_dump()
+        data["content_validation"] = {
+            "method": "user-provided information",
+            "accepted_claim_count": 0,
+            "manual_content_present": True,
+            "limitation": "User-provided details were not independently verified against public sources.",
+        }
+        return ProductInput.model_validate(data)
+
+    result = research_product(product.product_name, product.product_url)
+    validated = validate_product_research(
+        product.product_name,
+        result,
+        manual_description=product.description,
+        manual_features=product.features,
+    )
+    description = validated["description"]
+    features = validated["features"]
+
+    if not description and not features:
+        raise ValueError(
+            "We could not verify usable details for this exact product from the supplied URL or public sources. "
+            "Please add a short description or product features and try again."
+        )
+
+    data = product.model_dump()
+    data["description"] = description
+    data["features"] = features
+    data["research_sources"] = validated["validated_sources"] or result.get("sources") or []
+    data["research_warnings"] = list(result.get("warnings") or [])
+    data["research_warnings"].extend(
+        [f"Conflicting claims excluded: {claim}" for claim in validated["conflicting_claims"][:5]]
+    )
+    data["validated_claims"] = validated["validated_claims"]
+    data["content_validation"] = validated["validation_summary"]
+    data["product_url"] = product.product_url
+    data["scraped_image_urls"] = list(dict.fromkeys(result.get("image_urls") or []))[:12]
+    data["image_research_sources"] = result.get("image_search_results") or []
+    return ProductInput.model_validate(data)
+
+
 @app.post("/generate-storyboard")
 def create_storyboard(
     product: ProductInput,
@@ -891,26 +1002,35 @@ def create_storyboard(
 ):
     try:
         generation_id = _validate_generation_id(generation_id)
-        _set_generation_progress(generation_id, 25, "Checking product images")
-        images = collect_product_images(product)
-        _set_generation_progress(generation_id, 30, "Generating storyboard")
+        with track_token_usage() as usage:
+            _set_generation_progress(generation_id, 12, "Reading product information")
+            product = _research_and_enrich_product(product)
+            _set_generation_progress(generation_id, 25, "Checking product images")
+            images = collect_product_images(product)
+            # Persist resolved local image filenames so the review editor can
+            # preview/select both uploaded and automatically discovered images.
+            product = product.model_copy(update={
+                "image_files": images,
+                "image_urls": [],
+                "scraped_image_urls": [],
+            })
+            _set_generation_progress(generation_id, 30, "Generating storyboard")
 
-        def update_storyboard_progress(percent: int, stage: str):
-            # Map storyboard's internal 8-100% onto the overall generation range.
-            overall = 30 + round(percent * 0.70)
-            _set_generation_progress(generation_id, overall, stage)
+            def update_storyboard_progress(percent: int, stage: str):
+                overall = 30 + round(percent * 0.70)
+                _set_generation_progress(generation_id, overall, stage)
 
-        storyboard = generate_scenes(product, images, update_storyboard_progress)
+            storyboard = generate_scenes(product, images, update_storyboard_progress)
+            token_usage = calculate_usage_cost(usage)
         _set_generation_progress(
-            generation_id,
-            100,
-            "Storyboard ready for review",
-            status="completed",
+            generation_id, 100, "Storyboard ready for review", status="completed"
         )
         return {
             "status": "success",
             "message": "Storyboard generated successfully!",
             "storyboard": _storyboard_dict(storyboard),
+            "product": product.model_dump(mode="json"),
+            "token_usage": token_usage,
         }
     except ValueError as error:
         _set_generation_progress(generation_id, 0, "Storyboard generation failed", "failed", str(error))
@@ -1130,7 +1250,7 @@ async def generate_approved_video(
             expected_aspect_ratio=product.aspect_ratio,
         )
         storyboard = request.storyboard.model_dump(mode="json")
-        with track_token_usage() as usage:
+        with track_token_usage(initial=request.token_usage) as usage:
             result = await _render_and_save_video(
                 product, storyboard, available_images, palette=request.palette,
                 generation_id=generation_id, token_usage_ref=usage,
